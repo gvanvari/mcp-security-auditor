@@ -55,6 +55,12 @@ outputs:
   report-path:
     description: 'Path to the human-readable report (markdown/html), when --format is not none.'
     value: ${{ steps.scan.outputs.report-path }}
+  scan-status:
+    description: 'Aggregate scan status: complete, partial, failed, skipped, unsupported, or error.'
+    value: ${{ steps.scan.outputs.scan-status }}
+  exit-code:
+    description: 'Wrapper exit code: 0 for success, 1 for a finding gate or operational error, 3 for incomplete analysis.'
+    value: ${{ steps.scan.outputs.exit-code }}
 
 runs:
   using: 'composite'
