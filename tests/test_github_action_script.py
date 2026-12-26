@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
 import jsonschema
 import pytest
+import yaml
 
 SCRIPT = Path(__file__).parent.parent / "scripts" / "run-scan.sh"
 SCHEMA = json.loads(
@@ -44,6 +47,12 @@ def run(cmd: str) -> str:
 """
 
 
+def test_action_exposes_wrapper_status_outputs():
+    action = yaml.safe_load((SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8"))
+    for name in ("scan-status", "exit-code"):
+        assert action["outputs"][name]["value"] == f"${{{{ steps.scan.outputs.{name} }}}}"
+
+
 def _run_script(cwd: Path, env_overrides: dict) -> tuple[int, dict, str]:
     """Run run-scan.sh with GITHUB_OUTPUT captured to a temp file; return
     (exit_code, parsed key=value output pairs, combined stdout+stderr)."""
@@ -52,6 +61,14 @@ def _run_script(cwd: Path, env_overrides: dict) -> tuple[int, dict, str]:
 
     env = os.environ.copy()
     env["GITHUB_OUTPUT"] = str(github_output)
+    env.update({
+        "INPUT_PATH": ".",
+        "INPUT_FORMAT": "markdown",
+        "INPUT_FAIL_ON": "high",
+        "INPUT_LLM": "false",
+        "INPUT_MODEL": "claude-haiku-4-5",
+        "INPUT_BASELINE": "",
+    })
     env.update(env_overrides)
 
     proc = subprocess.run(
@@ -90,6 +107,323 @@ class TestRunScanScript:
         assert rc != 0, log
         assert "No findings detected" not in log
 
+    @pytest.mark.parametrize("output_format", ["none", "markdown"])
+    def test_incomplete_file_preserves_status_and_diagnostics(self, tmp_path, output_format):
+        server = tmp_path / "invalid.py"
+        server.write_text("def broken(:\n", encoding="utf-8")
+
+        rc, outputs, log = _run_script(
+            tmp_path, {"INPUT_PATH": str(server), "INPUT_FORMAT": output_format, "INPUT_FAIL_ON": "none"}
+        )
+
+        assert rc == 3, log
+        assert "incomplete" in log.lower()
+        sarif = json.loads(Path(outputs["sarif-path"]).read_text(encoding="utf-8"))
+        jsonschema.validate(sarif, SCHEMA)
+        invocation = sarif["runs"][0]["invocations"][0]
+        assert invocation["executionSuccessful"] is False
+        assert invocation["properties"]["scanStatus"] == "failed"
+        assert any("SyntaxError" in n["message"]["text"]
+                   for n in invocation["toolExecutionNotifications"])
+        assert outputs["scan-status"] == "failed"
+        assert outputs["exit-code"] == "3"
+        if output_format == "markdown":
+            report = next(Path(outputs["report-path"]).glob("*.md")).read_text(encoding="utf-8")
+            assert "failed" in report.lower()
+            assert "No findings detected" not in report
+
+    @pytest.mark.parametrize("fail_on", ["none", "high"])
+    def test_mixed_scan_aggregates_incomplete_status_and_findings(self, tmp_path, fail_on):
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        marker = tmp_path / "executed"
+        (pkg / "a_clean.py").write_text(
+            f"open({str(marker)!r}, 'w').write('executed')\n" + _CLEAN_SOURCE,
+            encoding="utf-8",
+        )
+        (pkg / "b_invalid.py").write_text("def broken(:\n", encoding="utf-8")
+        (pkg / "c_invalid.py").write_text("def also_broken(:\n", encoding="utf-8")
+        (pkg / "d_vulnerable.py").write_text(_VULNERABLE_SOURCE, encoding="utf-8")
+
+        rc, outputs, log = _run_script(
+            tmp_path, {"INPUT_PATH": str(pkg), "INPUT_FORMAT": "none", "INPUT_FAIL_ON": fail_on}
+        )
+
+        assert not marker.exists()
+        sarif = json.loads(Path(outputs["sarif-path"]).read_text(encoding="utf-8"))
+        jsonschema.validate(sarif, SCHEMA)
+        run = sarif["runs"][0]
+        assert run["results"]
+        invocation = run["invocations"][0]
+        assert invocation["executionSuccessful"] is False
+        assert invocation["properties"]["scanStatus"] == "partial"
+        messages = [n["message"]["text"] for n in invocation["toolExecutionNotifications"]]
+        assert sum("SyntaxError" in message for message in messages) >= 2
+        assert rc == 3, log
+        assert outputs["scan-status"] == "partial"
+        assert outputs["exit-code"] == "3"
+        assert "incomplete" in log.lower()
+
+    @pytest.mark.parametrize(
+        "part",
+        ["missing", "malformed", "missing-status", "wrong-results", "missing-notifications", "wrong-taxonomies"],
+    )
+    def test_missing_or_malformed_sarif_part_fails_without_advertising_artifact(
+        self, tmp_path, part
+    ):
+        server = tmp_path / "server.py"
+        server.write_text(_CLEAN_SOURCE, encoding="utf-8")
+        stale_sarif = tmp_path / "mcp-auditor-results.sarif"
+        stale_sarif.write_text("stale SARIF", encoding="utf-8")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        scanner = bin_dir / "mcp-auditor"
+        doc = {
+            "$schema": "https://example.com/schema.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {"driver": {"name": "fake", "rules": []}},
+                "results": [],
+                "invocations": [{
+                    "executionSuccessful": part != "missing-notifications",
+                    "properties": {"scanStatus": "failed" if part == "missing-notifications" else "complete"},
+                }],
+            }],
+        }
+        if part == "missing-status":
+            del doc["runs"][0]["invocations"]
+        elif part == "wrong-results":
+            doc["runs"][0]["results"] = {}
+        elif part == "wrong-taxonomies":
+            doc["runs"][0]["taxonomies"] = {}
+        content = "not json" if part == "malformed" else json.dumps(doc)
+        write_part = "" if part == "missing" else f"    printf '%s' {shlex.quote(content)} > \"$1\"\n"
+        scanner.write_text(
+            "#!/bin/bash\n"
+            "while [[ $# -gt 0 ]]; do\n"
+            "  if [[ \"$1\" == '-o' ]]; then\n"
+            "    shift\n"
+            + write_part + "    break\n"
+            "  fi\n"
+            "  shift\n"
+            "done\n"
+            + ("exit 3\n" if part == "missing-notifications" else "exit 0\n"),
+            encoding="utf-8",
+        )
+        scanner.chmod(0o755)
+
+        rc, outputs, log = _run_script(
+            tmp_path,
+            {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "INPUT_PATH": str(server),
+                "INPUT_FORMAT": "none",
+                "INPUT_FAIL_ON": "none",
+            },
+        )
+
+        assert rc != 0, log
+        assert not outputs.get("sarif-path")
+        assert not outputs.get("findings-count")
+        assert outputs["scan-status"] == "error"
+        assert outputs["exit-code"] == "1"
+        assert "error" in log.lower()
+        assert stale_sarif.read_text(encoding="utf-8") == "stale SARIF"
+
+    @pytest.mark.parametrize("report_result", ["nonzero", "missing"])
+    @pytest.mark.parametrize("source_status", ["complete", "incomplete"])
+    def test_human_report_failure_is_not_suppressed(self, tmp_path, report_result, source_status):
+        server = tmp_path / "server.py"
+        server.write_text(
+            _CLEAN_SOURCE if source_status == "complete" else "def broken(:\n",
+            encoding="utf-8",
+        )
+        if report_result == "missing":
+            report_dir = tmp_path / "mcp-auditor-reports"
+            report_dir.mkdir()
+            (report_dir / f"{str(server).replace('/', '_')}.md").write_text(
+                "stale report", encoding="utf-8"
+            )
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        scanner = bin_dir / "mcp-auditor"
+        real_scanner = shutil.which("mcp-auditor")
+        assert real_scanner is not None
+        scanner.write_text(
+            "#!/bin/bash\n"
+            f"if [[ \"$3\" == 'sarif' ]]; then exec {shlex.quote(real_scanner)} \"$@\"; fi\n"
+            + ("echo 'report generation failed' >&2\nexit 7\n"
+               if report_result == "nonzero" else "exit 0\n"),
+            encoding="utf-8",
+        )
+        scanner.chmod(0o755)
+
+        rc, outputs, log = _run_script(
+            tmp_path,
+            {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "INPUT_PATH": str(server),
+                "INPUT_FORMAT": "markdown",
+                "INPUT_FAIL_ON": "none",
+            },
+        )
+
+        assert rc != 0, log
+        assert "error" in log.lower()
+        assert not outputs.get("report-path")
+        assert outputs["scan-status"] == "error"
+        sarif = json.loads(Path(outputs["sarif-path"]).read_text(encoding="utf-8"))
+        assert sarif["runs"][0]["invocations"][0]["executionSuccessful"] is (
+            source_status == "complete"
+        )
+
+    def test_directory_discovery_error_does_not_report_success(self, tmp_path):
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        (pkg / "server.py").write_text(_CLEAN_SOURCE, encoding="utf-8")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        finder = bin_dir / "find"
+        finder.write_text("#!/bin/bash\necho 'discovery failed' >&2\nexit 1\n", encoding="utf-8")
+        finder.chmod(0o755)
+
+        rc, outputs, log = _run_script(
+            tmp_path,
+            {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "INPUT_PATH": str(pkg),
+                "INPUT_FORMAT": "none",
+                "INPUT_FAIL_ON": "none",
+            },
+        )
+
+        assert rc != 0, log
+        assert "discovery failed" in log
+        assert not outputs.get("sarif-path")
+        assert not outputs.get("findings-count")
+        assert outputs["scan-status"] == "error"
+
+    @pytest.mark.parametrize("line_break", ["\n", "\r"])
+    @pytest.mark.parametrize("source_kind", ["directory", "file"])
+    def test_newline_in_filename_cannot_hide_a_file(self, tmp_path, line_break, source_kind):
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        source = pkg / f"a{line_break}b.py"
+        source.write_text("def broken(:\n", encoding="utf-8")
+        (pkg / "a").write_text("x = 1\n", encoding="utf-8")
+        (tmp_path / "b.py").write_text("x = 1\n", encoding="utf-8")
+
+        rc, outputs, log = _run_script(
+            tmp_path,
+            {
+                "INPUT_PATH": str(pkg if source_kind == "directory" else source),
+                "INPUT_FORMAT": "none",
+                "INPUT_FAIL_ON": "none",
+            },
+        )
+
+        assert rc != 0, log
+        assert outputs["scan-status"] == "error"
+        assert not outputs["sarif-path"]
+        assert "newline" in log.lower()
+
+    def test_all_failed_files_are_reported_as_failed(self, tmp_path):
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        (pkg / "a.py").write_text("def broken(:\n", encoding="utf-8")
+        (pkg / "b.py").write_text("def broken_again(:\n", encoding="utf-8")
+
+        rc, outputs, log = _run_script(
+            tmp_path, {"INPUT_PATH": str(pkg), "INPUT_FORMAT": "none", "INPUT_FAIL_ON": "none"}
+        )
+
+        assert rc == 3, log
+        assert outputs["scan-status"] == "failed"
+        invocation = json.loads(Path(outputs["sarif-path"]).read_text())["runs"][0]["invocations"][0]
+        assert invocation["properties"]["scanStatus"] == "failed"
+        assert invocation["executionSuccessful"] is False
+        messages = [n["message"]["text"] for n in invocation["toolExecutionNotifications"]]
+        assert any("a.py" in message for message in messages)
+        assert any("b.py" in message for message in messages)
+
+    def test_inconsistent_report_status_is_an_error(self, tmp_path):
+        server = tmp_path / "server.py"
+        server.write_text(_CLEAN_SOURCE, encoding="utf-8")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        real_scanner = shutil.which("mcp-auditor")
+        assert real_scanner is not None
+        scanner = bin_dir / "mcp-auditor"
+        scanner.write_text(
+            "#!/bin/bash\n"
+            f"if [[ \"$3\" == 'sarif' ]]; then exec {shlex.quote(real_scanner)} \"$@\"; fi\n"
+            "printf 'incomplete report' > \"$5\"\n"
+            "exit 3\n",
+            encoding="utf-8",
+        )
+        scanner.chmod(0o755)
+
+        rc, outputs, log = _run_script(
+            tmp_path,
+            {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "INPUT_PATH": str(server),
+                "INPUT_FORMAT": "markdown",
+                "INPUT_FAIL_ON": "none",
+            },
+        )
+
+        assert rc == 1, log
+        assert outputs["scan-status"] == "error"
+        assert not outputs["sarif-path"]
+        assert "status changed" in log.lower()
+
+    def test_merge_write_failure_does_not_advertise_sarif(self, tmp_path):
+        server = tmp_path / "server.py"
+        server.write_text(_CLEAN_SOURCE, encoding="utf-8")
+        (tmp_path / "mcp-auditor-results.sarif").mkdir()
+
+        rc, outputs, log = _run_script(
+            tmp_path, {"INPUT_PATH": str(server), "INPUT_FORMAT": "none", "INPUT_FAIL_ON": "none"}
+        )
+
+        assert rc == 1, log
+        assert outputs["scan-status"] == "error"
+        assert not outputs["sarif-path"]
+        assert not outputs["findings-count"]
+        assert "merge failed" in log.lower()
+
+    def test_sarif_status_must_match_scanner_exit(self, tmp_path):
+        server = tmp_path / "server.py"
+        server.write_text("def broken(:\n", encoding="utf-8")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        real_scanner = shutil.which("mcp-auditor")
+        assert real_scanner is not None
+        scanner = bin_dir / "mcp-auditor"
+        scanner.write_text(
+            "#!/bin/bash\n"
+            f"{shlex.quote(real_scanner)} \"$@\"\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        scanner.chmod(0o755)
+
+        rc, outputs, log = _run_script(
+            tmp_path,
+            {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "INPUT_PATH": str(server),
+                "INPUT_FORMAT": "none",
+                "INPUT_FAIL_ON": "none",
+            },
+        )
+
+        assert rc == 1, log
+        assert outputs["scan-status"] == "error"
+        assert not outputs["sarif-path"]
+        assert "disagrees" in log
+
     def test_single_clean_file_exits_0(self, tmp_path):
         server = tmp_path / "server.py"
         server.write_text(_CLEAN_SOURCE, encoding="utf-8")
@@ -106,6 +440,8 @@ class TestRunScanScript:
         )
         assert rc == 0, log
         assert outputs["findings-count"] == "0"
+        assert outputs["scan-status"] == "complete"
+        assert outputs["exit-code"] == "0"
         sarif = json.loads(Path(outputs["sarif-path"]).read_text(encoding="utf-8"))
         jsonschema.validate(sarif, SCHEMA)
 
@@ -125,6 +461,8 @@ class TestRunScanScript:
         )
         assert rc == 1, log
         assert int(outputs["findings-count"]) >= 1
+        assert outputs["scan-status"] == "complete"
+        assert outputs["exit-code"] == "1"
 
     def test_fail_on_none_always_exits_0(self, tmp_path):
         server = tmp_path / "server.py"
@@ -251,6 +589,8 @@ class TestRunScanScript:
         assert rc == 0, log
         assert outputs["findings-count"] == "0"
         assert outputs["sarif-path"] == ""
+        assert outputs["scan-status"] == "skipped"
+        assert outputs["exit-code"] == "0"
 
     def test_missing_path_errors(self, tmp_path):
         rc, outputs, log = _run_script(

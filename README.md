@@ -132,9 +132,7 @@ source analysis was incomplete.
 
 `Analyzer.analyze()` retains its list return for complete scans. For an
 incomplete scan it raises `IncompleteScanError`, whose `result` attribute
-contains the status, warnings, and any partial findings. The action wrapper
-does not yet preserve the distinct incomplete exit code or reliably aggregate
-incomplete status across its SARIF output.
+contains the status, warnings, and any partial findings.
 
 ### Suppressing known findings
 
@@ -170,25 +168,46 @@ jobs:
 
       - uses: gvanvari/mcp-security-auditor@main
         id: audit
+        continue-on-error: true
         with:
           path: . # file or directory, scanned recursively
           fail-on: high # critical | high | medium | low | none
 
       - uses: github/codeql-action/upload-sarif@v3
+        if: ${{ always() && steps.audit.outputs.sarif-path != '' }}
         with:
           sarif_file: ${{ steps.audit.outputs.sarif-path }}
+
+      - name: Enforce scan outcome
+        if: ${{ always() && steps.audit.outcome == 'failure' }}
+        shell: bash
+        run: exit 1
 ```
 
 Inputs mirror the CLI: `path`, `format` (report artifact alongside SARIF —
 `markdown`, `html`, or `none`), `fail-on`, `llm` (+ `anthropic-api-key`,
 `model`), and `baseline`. Outputs: `sarif-path`, `report-path`,
-`findings-count`. The action fails the step when `fail-on` is tripped —
-combine with `continue-on-error: true` on the scan step if you want the SARIF
-upload to run regardless (see
-[`.github/workflows/mcp-security-scan.yml`](.github/workflows/mcp-security-scan.yml)
-for the full pattern, including a job that scans this repo's own intentionally
-vulnerable [`eval/corpus`](eval/corpus) benchmark with `fail-on: none` purely
-to demonstrate SARIF upload + PR annotations).
+`findings-count`, `scan-status`, and `exit-code`. The wrapper exits `0` for
+a complete scan below the finding threshold, `1` for the finding gate or an
+operational error, and `3` for incomplete analysis; incomplete analysis takes
+precedence over the finding gate, including with `fail-on: none`. Operational
+errors take precedence over either scan result and set `scan-status` to
+`error`. An empty directory remains a successful no-op with status `skipped`.
+
+The combined SARIF retains available findings and aggregates completion status
+and diagnostics across files. It is not published as an output when a part is
+missing, cannot be parsed, lacks required merge or status fields, is
+inconsistent, or cannot be merged. These checks do not validate the full SARIF
+standard. A separately generated
+human-readable report failure fails the action and suppresses `report-path`,
+but valid SARIF remains available. Existing files in the report directory may
+be stale. The action scans each file separately for SARIF and human-readable
+output; inconsistent completion status between those passes is an error.
+Paths containing newlines or carriage returns are rejected.
+
+The example uses `continue-on-error` to permit uploading available SARIF and
+then explicitly restores the failed outcome. Do not upload an empty
+`sarif-path` or use `continue-on-error` without a later failure check.
 
 ---
 
