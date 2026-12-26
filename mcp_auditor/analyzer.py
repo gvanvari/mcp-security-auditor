@@ -14,9 +14,10 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 import click
+from pydantic import BaseModel, Field
 from rich.console import Console
 from rich.panel import Panel
 
@@ -39,6 +40,48 @@ from mcp_auditor.suppression import (
 )
 
 console = Console(stderr=True)
+
+
+class AnalysisResult(BaseModel):
+    """Completion status and diagnostics for one analysis."""
+
+    id: str
+    status: Literal["complete", "partial", "failed", "skipped", "unsupported"]
+    required: bool
+    messages: List[str] = Field(default_factory=list)
+
+
+class ScanEnvelope(BaseModel):
+    """Status-bearing result of a single-file native scan."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    file_path: str
+    status: Literal["complete", "partial", "failed", "skipped", "unsupported"]
+    analyses: List[AnalysisResult]
+    findings: List[EnrichedFinding]
+
+
+class IncompleteScanError(RuntimeError):
+    """Raised by the list API when required analysis did not complete."""
+
+    def __init__(self, result: ScanEnvelope) -> None:
+        self.result = result
+        super().__init__(f"Scan incomplete ({result.status}): {result.file_path}")
+
+
+def _aggregate_status(
+    analyses: List[AnalysisResult], has_findings: bool = False
+) -> Literal["complete", "partial", "failed", "skipped", "unsupported"]:
+    required = [analysis for analysis in analyses if analysis.required]
+    if required and all(analysis.status == "complete" for analysis in required):
+        return "complete"
+    if has_findings or any(analysis.status in ("complete", "partial") for analysis in required):
+        return "partial"
+    if required and all(analysis.status == "skipped" for analysis in required):
+        return "skipped"
+    if required and all(analysis.status == "unsupported" for analysis in required):
+        return "unsupported"
+    return "failed"
 
 
 def _dedup_vectors(vectors: List[ThreatVector]) -> List[ThreatVector]:
@@ -79,14 +122,59 @@ class Analyzer:
         model: str = "claude-haiku-4-5",
     ) -> List[EnrichedFinding]:
         """
-        Run the full pipeline on a single Python file.
+        Run the full pipeline, raising if required analysis is incomplete.
 
         Returns list[EnrichedFinding] sorted CRITICAL → LOW.
         LLM phase is skipped when api_key is None.
         """
+        result = self.scan(file_path, api_key=api_key, model=model)
+        if result.status != "complete":
+            raise IncompleteScanError(result)
+        return result.findings
+
+    def scan(
+        self,
+        file_path: str,
+        api_key: Optional[str] = None,
+        model: str = "claude-haiku-4-5",
+    ) -> ScanEnvelope:
+        """Run the pipeline and return findings with per-analysis status."""
         # Phase 1 — extraction (two extractors, results merged)
-        ast_result: ScanResult = self._ast_extractor.analyze(file_path)
-        desc_result: ScanResult = self._desc_analyzer.analyze(file_path)
+        def extract(extractor: ASTExtractor | ToolDescriptionAnalyzer) -> ScanResult:
+            try:
+                return extractor.analyze(file_path)
+            except UnicodeError:
+                return ScanResult(
+                    file_path=file_path,
+                    parse_status="failed",
+                    parse_warning="Could not decode source file as UTF-8.",
+                )
+            except OSError as exc:
+                return ScanResult(
+                    file_path=file_path,
+                    parse_status="failed",
+                    parse_warning=f"Could not read source file ({type(exc).__name__}).",
+                )
+
+        ast_result = extract(self._ast_extractor)
+        desc_result = extract(self._desc_analyzer)
+        statuses: dict[str, Literal["complete", "partial", "failed"]] = {
+            "ok": "complete",
+            "partial": "partial",
+            "failed": "failed",
+        }
+        analyses = [
+            AnalysisResult(
+                id=analysis_id,
+                status=statuses[result.parse_status],
+                required=True,
+                messages=[result.parse_warning] if result.parse_warning else [],
+            )
+            for analysis_id, result in (
+                ("ast", ast_result),
+                ("tool_descriptions", desc_result),
+            )
+        ]
 
         # P3-1: the two extractors can independently flag the same sink
         # (e.g. a docstring-level pattern that also matches an AST rule at
@@ -105,17 +193,41 @@ class Analyzer:
         enriched: List[EnrichedFinding] = self._router.route(merged)
 
         # Phase 3 — LLM reasoning (optional)
-        if api_key:
+        if api_key and _aggregate_status(analyses, has_findings=bool(enriched)) != "failed":
             from mcp_auditor.reasoner.claude_provider import ClaudeProvider
 
             provider = ClaudeProvider(api_key=api_key, model=model)
             enriched = provider.analyze_batch(enriched)
+            analyses.append(AnalysisResult(id="llm", status="complete", required=True))
+        elif api_key:
+            analyses.append(
+                AnalysisResult(
+                    id="llm",
+                    status="skipped",
+                    required=True,
+                    messages=["LLM enrichment was not run because extraction failed."],
+                )
+            )
+        else:
+            analyses.append(
+                AnalysisResult(
+                    id="llm",
+                    status="skipped",
+                    required=False,
+                    messages=["LLM enrichment was not requested."],
+                )
+            )
 
         # Sort CRITICAL first
         _order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
         enriched.sort(key=lambda f: _order.get(f.vector.severity.value, 9))
 
-        return enriched
+        return ScanEnvelope(
+            file_path=file_path,
+            status=_aggregate_status(analyses, has_findings=bool(enriched)),
+            analyses=analyses,
+            findings=enriched,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -177,7 +289,7 @@ def _exceeds_threshold(findings: List[EnrichedFinding], fail_on: str) -> bool:
     type=click.Choice(_FAIL_ON_CHOICES, case_sensitive=False),
     default="high",
     show_default=True,
-    help="Minimum severity that causes a non-zero exit code. 'none' always exits 0.",
+    help="Minimum severity that causes a non-zero exit code. 'none' disables the finding gate.",
 )
 @click.option(
     "--baseline",
@@ -323,7 +435,7 @@ _EXCLUDED_DIRS_SET: frozenset[str] = frozenset({
     type=click.Choice(_FAIL_ON_CHOICES, case_sensitive=False),
     default="high",
     show_default=True,
-    help="Minimum severity (across all scanned files) that causes a non-zero exit code. 'none' always exits 0.",
+    help="Minimum severity (across all scanned files) that causes a non-zero exit code. 'none' disables the finding gate.",
 )
 def scan_all(
     directory: str,

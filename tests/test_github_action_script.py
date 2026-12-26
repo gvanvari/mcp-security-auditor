@@ -73,6 +73,23 @@ def _run_script(cwd: Path, env_overrides: dict) -> tuple[int, dict, str]:
 
 
 class TestRunScanScript:
+    def test_incomplete_scan_fails_even_when_finding_gate_is_disabled(self, tmp_path):
+        server = tmp_path / "server.py"
+        server.write_text("def broken(:\n", encoding="utf-8")
+
+        rc, _, log = _run_script(
+            tmp_path,
+            {
+                "INPUT_PATH": str(server),
+                "INPUT_FORMAT": "none",
+                "INPUT_FAIL_ON": "none",
+                "INPUT_LLM": "false",
+                "INPUT_BASELINE": "",
+            },
+        )
+        assert rc != 0, log
+        assert "No findings detected" not in log
+
     def test_single_clean_file_exits_0(self, tmp_path):
         server = tmp_path / "server.py"
         server.write_text(_CLEAN_SOURCE, encoding="utf-8")

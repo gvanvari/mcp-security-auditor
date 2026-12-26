@@ -54,7 +54,7 @@ mcp-auditor path/to/mcp_server.py --llm --model claude-opus-4-5
 # Only fail CI on CRITICAL findings (default threshold is HIGH)
 mcp-auditor path/to/mcp_server.py --fail-on critical
 
-# Report findings but never fail CI
+# Report findings without failing on their severity
 mcp-auditor path/to/mcp_server.py --fail-on none
 
 # Accept today's findings as a baseline (writes .mcp-auditor-baseline by default)
@@ -85,7 +85,37 @@ any external service and requires no credentials.
 
 `--fail-on {critical,high,medium,low,none}` (default `high`) controls which
 severity causes a non-zero exit code — only reachable-or-unknown findings
-(P1-3) at or above the threshold count. `none` always exits 0 (report-only).
+(P1-3) at or above the threshold count. `none` disables the finding gate;
+an incomplete scan can still fail.
+
+### Python API
+
+Use `Analyzer.scan()` to inspect completion separately from findings:
+
+```python
+from mcp_auditor.analyzer import Analyzer
+
+result = Analyzer().scan("path/to/server.py")
+if result.status == "complete":
+    findings = result.findings
+else:
+    for analysis in result.analyses:
+        print(analysis.id, analysis.status, analysis.messages)
+```
+
+The versioned result has `schema_version` `"1.0"`, `file_path`, `status`,
+`analyses`, and severity-sorted `findings`. Both the AST and tool-description
+analyses are required; each has an ID, status, `required` flag, and messages.
+Statuses are `complete`, `partial`, `failed`, `skipped`, and `unsupported`.
+An optional, unrequested LLM phase is `skipped` and does not make a completed
+native scan incomplete. A requested LLM failure currently propagates as an
+exception rather than returning a partial enrichment result.
+
+`Analyzer.analyze()` retains its list return for complete scans. For an
+incomplete scan it raises `IncompleteScanError`, whose `result` attribute
+contains the status, warnings, and any partial findings. The CLI currently
+fails on this exception without producing an incomplete report; structured
+CLI and action handling of incomplete scans is not yet available.
 
 ### Suppressing known findings
 
