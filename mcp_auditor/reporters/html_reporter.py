@@ -38,7 +38,9 @@ _SEVERITY_ORDER = {
 
 
 class HTMLReporter:
-    def generate(self, findings: List[EnrichedFinding], file_path: str = "") -> str:
+    def generate(
+        self, findings: List[EnrichedFinding], file_path: str = "", *, scan_status: str = "complete"
+    ) -> str:
         sorted_findings = sorted(
             findings,
             key=lambda f: (_SEVERITY_ORDER[f.vector.severity], f.vector.rule_id),
@@ -53,7 +55,13 @@ class HTMLReporter:
         )
 
         empty_msg = (
-            '<p class="empty">✅ No findings detected.</p>' if not findings else ""
+            '<p class="empty">✅ No findings detected.</p>'
+            if not findings and scan_status == "complete" else ""
+        )
+        status_msg = (
+            f'<p><strong>Scan status: {html.escape(scan_status.upper())}'
+            ' — results are incomplete.</strong></p>'
+            if scan_status != "complete" else ""
         )
 
         return _HTML_TEMPLATE.format(
@@ -65,6 +73,7 @@ class HTMLReporter:
             low=counts[Severity.LOW],
             cards=cards_html,
             empty_msg=empty_msg,
+            status_msg=status_msg,
         )
 
     # ------------------------------------------------------------------
@@ -214,6 +223,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <div class="container">
   <h1>🔍 MCP Security Audit Report</h1>
   <p class="subtitle">File: <code>{file_path}</code></p>
+  {status_msg}
 
   <div class="summary">
     <div class="stat"><div class="stat-num">{total}</div><div class="stat-label">Total</div></div>
