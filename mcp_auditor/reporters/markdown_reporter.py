@@ -29,10 +29,12 @@ _SEVERITY_BADGE = {
 
 
 class MarkdownReporter:
-    def generate(self, findings: List[EnrichedFinding], file_path: str = "") -> str:
+    def generate(
+        self, findings: List[EnrichedFinding], file_path: str = "", *, scan_status: str = "complete"
+    ) -> str:
         """Return a Markdown string for the given findings."""
         if not findings:
-            return self._empty_report(file_path)
+            return self._empty_report(file_path, scan_status)
 
         sorted_findings = sorted(
             findings,
@@ -45,6 +47,8 @@ class MarkdownReporter:
         lines.append("# MCP Security Audit Report")
         if file_path:
             lines.append(f"\n**File:** `{file_path}`\n")
+        if scan_status != "complete":
+            lines.append(f"\n**Scan status:** {scan_status.upper()} — results are incomplete.\n")
 
         # Summary table
         lines.append(self._summary_table(findings))
@@ -127,6 +131,11 @@ class MarkdownReporter:
         lines.append("---\n")
         return "\n".join(lines)
 
-    def _empty_report(self, file_path: str) -> str:
+    def _empty_report(self, file_path: str, scan_status: str) -> str:
         header = f"**File:** `{file_path}`\n\n" if file_path else ""
+        if scan_status != "complete":
+            return (
+                f"# MCP Security Audit Report\n\n{header}"
+                f"**Scan status:** {scan_status.upper()} — analysis is incomplete.\n"
+            )
         return f"# MCP Security Audit Report\n\n{header}No findings detected. ✅\n"

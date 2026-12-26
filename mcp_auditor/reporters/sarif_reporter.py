@@ -42,7 +42,14 @@ _CWE_TAXONOMY_VERSION = "4.9"
 
 
 class SARIFReporter:
-    def generate(self, findings: List[EnrichedFinding], file_path: str = "") -> str:
+    def generate(
+        self,
+        findings: List[EnrichedFinding],
+        file_path: str = "",
+        *,
+        scan_status: str | None = None,
+        notifications: List[str] | None = None,
+    ) -> str:
         """Return a SARIF 2.1.0 JSON string for the given findings."""
         rules = self._build_rules(findings)
         results = self._build_results(findings, file_path)
@@ -61,6 +68,17 @@ class SARIFReporter:
         }
         if taxonomies:
             run["taxonomies"] = taxonomies
+        if scan_status is not None:
+            invocation: Dict[str, Any] = {
+                "executionSuccessful": scan_status == "complete",
+                "properties": {"scanStatus": scan_status},
+            }
+            if notifications:
+                invocation["toolExecutionNotifications"] = [
+                    {"level": "error", "message": {"text": message}}
+                    for message in notifications
+                ]
+            run["invocations"] = [invocation]
 
         sarif: Dict[str, Any] = {
             "$schema": _SARIF_SCHEMA,

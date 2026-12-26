@@ -255,8 +255,19 @@ def _exceeds_threshold(findings: List[EnrichedFinding], fail_on: str) -> bool:
     )
 
 
+def _scan_notifications(result: ScanEnvelope) -> List[str]:
+    messages = [f"Scan incomplete ({result.status})."]
+    for analysis in result.analyses:
+        if analysis.required and analysis.status != "complete":
+            details = analysis.messages or ["No further details available."]
+            messages.extend(
+                f"{analysis.id} ({analysis.status}): {message}" for message in details
+            )
+    return messages
+
+
 @click.command()
-@click.argument("file", type=click.Path(exists=True, readable=True))
+@click.argument("file", type=click.Path(exists=True))
 @click.option(
     "--format",
     "output_format",
@@ -334,29 +345,43 @@ def main(
     console.print(f"[bold]Scanning[/bold] {file}...", style="blue")
 
     analyzer = Analyzer()
-    findings = analyzer.analyze(file, api_key=api_key, model=model)
+    result = analyzer.scan(file, api_key=api_key, model=model)
+    findings = result.findings
+    notifications = _scan_notifications(result) if result.status != "complete" else []
+    for notification in notifications:
+        console.print(notification, style="yellow", markup=False)
 
     # Suppression (P2-2) — inline ignore comments always apply; baseline is opt-in.
-    findings = apply_inline_ignores(findings, file)
+    if findings:
+        try:
+            findings = apply_inline_ignores(findings, file)
+        except UnicodeError:
+            if result.status == "complete":
+                raise
+            message = "Could not read inline ignores as UTF-8; findings remain unsuppressed."
+            notifications.append(message)
+            console.print(message, style="yellow", markup=False)
 
     effective_baseline_path = baseline_path or DEFAULT_BASELINE_PATH
 
-    if write_baseline_flag:
+    if write_baseline_flag and result.status == "complete":
         written = write_baseline(findings, file, effective_baseline_path)
         console.print(
             f"[green]Baseline written[/green] to {effective_baseline_path} "
             f"({written} finding(s))."
         )
         return
+    if write_baseline_flag:
+        console.print("Baseline not written: scan is incomplete.", style="yellow")
 
-    if baseline_path:
+    if baseline_path and not write_baseline_flag:
         if not Path(baseline_path).exists():
             console.print(f"[yellow]Baseline file not found:[/yellow] {baseline_path} (treating as empty)")
         findings = apply_baseline(findings, file, load_baseline(baseline_path))
 
-    if not findings:
+    if not findings and result.status == "complete":
         console.print("[green]No findings detected.[/green]")
-    else:
+    elif findings:
         suppressed_count = sum(1 for f in findings if f.suppressed)
         summary = f"Found [bold red]{len(findings)}[/bold red] finding(s)"
         if suppressed_count:
@@ -368,15 +393,17 @@ def main(
     # so --format is honored (in particular --format sarif) even when clean.
 
     if output_format in ("markdown", "both"):
-        md = MarkdownReporter().generate(findings, file_path=file)
+        md = MarkdownReporter().generate(findings, file_path=file, scan_status=result.status)
         _write_or_print(md, output if output_format == "markdown" else None)
 
     if output_format == "html":
-        report = HTMLReporter().generate(findings, file_path=file)
+        report = HTMLReporter().generate(findings, file_path=file, scan_status=result.status)
         _write_or_print(report, output)
 
     if output_format in ("sarif", "both"):
-        sarif = SARIFReporter().generate(findings, file_path=file)
+        sarif = SARIFReporter().generate(
+            findings, file_path=file, scan_status=result.status, notifications=notifications
+        )
         sarif_out = output if output_format == "sarif" else (
             output.replace(".md", ".sarif") if output else None
         )
@@ -386,6 +413,8 @@ def main(
     # P2-2) meets or exceeds --fail-on (P2-3, default HIGH — unchanged from
     # prior hardcoded behavior). constant-reachability findings and suppressed
     # findings (inline ignore or baseline) are reported but never fail CI.
+    if result.status != "complete":
+        sys.exit(3)
     if _exceeds_threshold(findings, fail_on):
         sys.exit(1)
 
@@ -463,37 +492,79 @@ def scan_all(
 
     root = Path(directory).resolve()
 
-    def _is_excluded(path: Path) -> bool:
-        """Return True if any path component is in the excluded set."""
-        return any(part in _EXCLUDED_DIRS_SET for part in path.relative_to(root).parts)
-
-    py_files = sorted(
-        f for f in root.rglob("*.py") if not _is_excluded(f)
-    )
+    discovery_errors: List[OSError] = []
+    py_files: List[Path] = []
+    for directory_path, dirnames, filenames in os.walk(root, onerror=discovery_errors.append):
+        dirnames[:] = [name for name in dirnames if name not in _EXCLUDED_DIRS_SET]
+        py_files.extend(
+            Path(directory_path) / name
+            for name in [*dirnames, *filenames]
+            if name.endswith(".py")
+        )
+    py_files.sort()
+    for error in discovery_errors:
+        console.print(
+            f"Could not enumerate {error.filename or root} ({type(error).__name__}).",
+            style="yellow",
+            markup=False,
+        )
     if not py_files:
+        if discovery_errors:
+            console.print(
+                "Directory scan incomplete (failed); existing reports were not updated "
+                "and may be stale.",
+                style="yellow",
+            )
+            sys.exit(3)
         console.print(f"[yellow]No .py files found in {directory}[/yellow]")
         return
 
     analyzer = Analyzer()
     html_reporter = HTMLReporter()
     all_results: dict = {}
+    file_analyses: List[AnalysisResult] = []
+    if discovery_errors:
+        file_analyses.append(
+            AnalysisResult(id="file_discovery", status="failed", required=True)
+        )
 
     for py_file in py_files:
         rel = py_file.relative_to(root)
         # Use relative path as key so subdirectory files are distinguishable
         result_key = str(rel)
         console.print(f"  Scanning [bold]{rel}[/bold]...", style="blue")
-        findings = analyzer.analyze(str(py_file), api_key=api_key, model=model)
+        result = analyzer.scan(str(py_file), api_key=api_key, model=model)
+        findings = result.findings
         all_results[result_key] = findings
+        file_analyses.append(
+            AnalysisResult(id=result_key, status=result.status, required=True)
+        )
+        if result.status != "complete":
+            for notification in _scan_notifications(result):
+                console.print(f"  {rel}: {notification}", style="yellow", markup=False)
 
         # Individual HTML report — mirror subdir structure under output_dir
         report_stem = str(rel).replace("/", "__").replace("\\", "__").replace(".py", "")
         report_path = out / f"{report_stem}-report.html"
         report_path.write_text(
-            html_reporter.generate(findings, file_path=str(py_file)),
+            html_reporter.generate(
+                findings, file_path=str(py_file), scan_status=result.status
+            ),
             encoding="utf-8",
         )
         console.print(f"    → {report_path} ({len(findings)} findings)", style="dim")
+
+    overall_status = _aggregate_status(
+        file_analyses, has_findings=any(all_results.values())
+    )
+    if overall_status != "complete":
+        console.print(
+            f"Directory scan incomplete ({overall_status}); individual reports are available. "
+            "Comparison, attack-surface, and metrics reports were not updated and may be stale.",
+            style="yellow",
+            markup=False,
+        )
+        sys.exit(3)
 
     # Comparison report across all MCPs
     comparison_path = out / "comparison-report.html"

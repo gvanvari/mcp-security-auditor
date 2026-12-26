@@ -32,6 +32,35 @@
         "taxonomies": {
           "type": "array",
           "items": { "$ref": "#/$defs/toolComponent" }
+        },
+        "invocations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["executionSuccessful"],
+            "properties": {
+              "executionSuccessful": { "type": "boolean" },
+              "properties": {
+                "type": "object",
+                "properties": {
+                  "scanStatus": {
+                    "enum": ["complete", "partial", "failed", "skipped", "unsupported"]
+                  }
+                }
+              },
+              "toolExecutionNotifications": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["level", "message"],
+                  "properties": {
+                    "level": { "enum": ["error", "warning", "note", "none"] },
+                    "message": { "$ref": "#/$defs/message" }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },

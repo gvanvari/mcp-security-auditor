@@ -1,5 +1,10 @@
+import json
+import os
+from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import patch
 
+import jsonschema
 import pytest
 from click.testing import CliRunner
 
@@ -9,6 +14,7 @@ from mcp_auditor.analyzer import (
     IncompleteScanError,
     _aggregate_status,
     main,
+    scan_all,
 )
 from mcp_auditor.extractors.ast_extractor import ASTExtractor
 from mcp_auditor.extractors.tool_description_analyzer import ToolDescriptionAnalyzer
@@ -149,9 +155,253 @@ def test_cli_does_not_report_invalid_source_as_clean(tmp_path):
 
     result = CliRunner().invoke(main, [str(source), "--fail-on", "none"])
 
-    assert result.exit_code != 0
-    assert isinstance(result.exception, IncompleteScanError)
+    assert result.exit_code == 3
     assert "No findings detected" not in result.output
+
+
+def test_cli_reports_incomplete_sarif_and_distinct_exit(tmp_path):
+    source = tmp_path / "invalid.py"
+    source.write_text("def broken(:\n    pass\n", encoding="utf-8")
+    output = tmp_path / "result.sarif"
+
+    result = CliRunner().invoke(
+        main, [str(source), "--format", "sarif", "-o", str(output), "--fail-on", "none"]
+    )
+
+    assert result.exit_code == 3, (result.output, result.exception)
+    assert "incomplete" in result.output.lower()
+    assert "No findings detected" not in result.output
+    sarif = json.loads(output.read_text(encoding="utf-8"))
+    schema = json.loads(
+        (Path(__file__).parent / "schemas" / "sarif-2.1.0.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    jsonschema.validate(sarif, schema)
+    invocation = sarif["runs"][0]["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert invocation["properties"]["scanStatus"] == "failed"
+    assert any("SyntaxError" in item["message"]["text"]
+               for item in invocation["toolExecutionNotifications"])
+
+
+def test_directory_continues_after_incomplete_file(tmp_path):
+    root = tmp_path / "package"
+    root.mkdir()
+    (root / "a_invalid.py").write_text("def broken(:\n", encoding="utf-8")
+    (root / "b_valid.py").write_text("x = 1\n", encoding="utf-8")
+    reports = tmp_path / "reports"
+
+    result = CliRunner().invoke(
+        scan_all, [str(root), "--output-dir", str(reports), "--fail-on", "none"]
+    )
+
+    assert result.exit_code == 3, (result.output, result.exception)
+    assert "partial" in result.output.lower()
+    assert (reports / "a_invalid-report.html").exists()
+    assert (reports / "b_valid-report.html").exists()
+    invalid_report = (reports / "a_invalid-report.html").read_text(encoding="utf-8")
+    assert "Scan status: FAILED" in invalid_report
+    assert "No findings detected" not in invalid_report
+    assert "not updated" in result.output
+    assert not (reports / "comparison-report.html").exists()
+
+
+def test_directory_discovery_error_cannot_appear_complete(tmp_path):
+    root = tmp_path / "package"
+    root.mkdir()
+    (root / "clean.py").write_text("x = 1\n", encoding="utf-8")
+    blocked = root / "blocked"
+    blocked.mkdir()
+    (blocked / "server.py").write_text("x = 1\n", encoding="utf-8")
+    real_scandir = os.scandir
+
+    def scandir(path):
+        if Path(path) == blocked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)
+
+    with patch("os.scandir", side_effect=scandir):
+        result = CliRunner().invoke(
+            scan_all, [str(root), "--output-dir", str(tmp_path / "reports"), "--fail-on", "none"]
+        )
+
+    assert result.exit_code == 3, (result.output, result.exception)
+    assert "partial" in result.output.lower()
+    assert "blocked" in result.output
+
+
+def test_directory_discovery_failure_without_files_is_failed(tmp_path):
+    root = tmp_path / "package"
+    root.mkdir()
+    error = PermissionError(13, "Permission denied", str(root))
+    with patch("os.scandir", side_effect=error):
+        result = CliRunner().invoke(
+            scan_all, [str(root), "--output-dir", str(tmp_path / "reports"), "--fail-on", "none"]
+        )
+
+    assert result.exit_code == 3, (result.output, result.exception)
+    assert "incomplete (failed)" in result.output.lower()
+
+
+def test_directory_incomplete_precedes_finding_gate_and_keeps_findings(tmp_path):
+    root = tmp_path / "package"
+    root.mkdir()
+    (root / "invalid.py").write_text("def broken(:\n", encoding="utf-8")
+    (root / "vulnerable.py").write_text(
+        "import os\nos.system('echo hi')\n", encoding="utf-8"
+    )
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    old_comparison = reports / "comparison-report.html"
+    old_comparison.write_text("existing report", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        scan_all, [str(root), "--output-dir", str(reports), "--fail-on", "high"]
+    )
+
+    assert result.exit_code == 3, (result.output, result.exception)
+    assert "partial" in result.output.lower()
+    assert "may be stale" in " ".join(result.output.split())
+    assert "MCP-CMI" in (reports / "vulnerable-report.html").read_text(encoding="utf-8")
+    assert old_comparison.read_text(encoding="utf-8") == "existing report"
+
+
+def test_directory_with_only_failed_files_reports_failed(tmp_path):
+    root = tmp_path / "package"
+    root.mkdir()
+    (root / "invalid.py").write_text("def broken(:\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        scan_all, [str(root), "--output-dir", str(tmp_path / "reports"), "--fail-on", "none"]
+    )
+
+    assert result.exit_code == 3
+    assert "incomplete (failed)" in result.output.lower()
+    assert "Done." not in result.output
+
+
+def test_complete_cli_scan_records_success_in_sarif(tmp_path):
+    source = tmp_path / "clean.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+
+    result = CliRunner().invoke(main, [str(source), "--format", "sarif", "--fail-on", "none"])
+
+    assert result.exit_code == 0
+    sarif = json.loads(result.stdout)
+    invocation = sarif["runs"][0]["invocations"][0]
+    assert invocation["executionSuccessful"] is True
+    assert invocation["properties"]["scanStatus"] == "complete"
+
+
+@pytest.mark.parametrize("output_format", ["markdown", "html", "sarif"])
+def test_partial_findings_survive_reporting_and_override_gate(tmp_path, output_format):
+    source = tmp_path / "server.py"
+    source.write_text("import os\nos.system('echo hi')\n", encoding="utf-8")
+    output = tmp_path / f"report.{output_format}"
+    analyzer = Analyzer()
+    failure = ScanResult(
+        file_path=str(source), parse_status="failed", parse_warning="analysis failed"
+    )
+
+    with (
+        patch.object(analyzer._desc_analyzer, "analyze", return_value=failure),
+        patch("mcp_auditor.analyzer.Analyzer", return_value=analyzer),
+    ):
+        result = CliRunner().invoke(
+            main, [str(source), "--format", output_format, "-o", str(output), "--fail-on", "high"]
+        )
+
+    assert result.exit_code == 3, (result.output, result.exception)
+    assert "partial" in result.output.lower()
+    report = output.read_text(encoding="utf-8")
+    assert "MCP-CMI" in report
+    assert "No findings detected" not in report
+    if output_format == "sarif":
+        run = json.loads(report)["runs"][0]
+        assert run["results"]
+        assert run["invocations"][0]["properties"]["scanStatus"] == "partial"
+        assert run["invocations"][0]["executionSuccessful"] is False
+    else:
+        assert "partial" in report.lower()
+
+
+@pytest.mark.parametrize("failure", ["encoding", "oversized", "unreadable"])
+def test_cli_source_failures_produce_incomplete_sarif(tmp_path, failure):
+    source = tmp_path / "server.py"
+    source.write_bytes(b"\xff" if failure == "encoding" else b"x = 1\n")
+    output = tmp_path / "result.sarif"
+    analyzer = Analyzer()
+
+    with ExitStack() as stack:
+        stack.enter_context(patch("mcp_auditor.analyzer.Analyzer", return_value=analyzer))
+        if failure == "oversized":
+            stack.enter_context(patch("mcp_auditor.extractors.ast_extractor._MAX_FILE_SIZE_BYTES", 1))
+            stack.enter_context(
+                patch("mcp_auditor.extractors.tool_description_analyzer._MAX_FILE_SIZE_BYTES", 1)
+            )
+        elif failure == "unreadable":
+            stack.enter_context(
+                patch.object(analyzer._ast_extractor, "analyze", side_effect=PermissionError)
+            )
+            stack.enter_context(
+                patch.object(analyzer._desc_analyzer, "analyze", side_effect=PermissionError)
+            )
+        result = CliRunner().invoke(
+            main, [str(source), "--format", "sarif", "-o", str(output), "--fail-on", "none"]
+        )
+
+    assert result.exit_code == 3, (result.output, result.exception)
+    invocation = json.loads(output.read_text(encoding="utf-8"))["runs"][0]["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert invocation["toolExecutionNotifications"]
+
+
+def test_incomplete_scan_does_not_overwrite_baseline(tmp_path):
+    source = tmp_path / "invalid.py"
+    source.write_text("def broken(:\n", encoding="utf-8")
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text('{"existing": true}', encoding="utf-8")
+
+    result = CliRunner().invoke(
+        main, [str(source), "--write-baseline", "--baseline", str(baseline)]
+    )
+
+    assert result.exit_code == 3
+    assert "Baseline not written" in result.output
+    assert baseline.read_text(encoding="utf-8") == '{"existing": true}'
+
+
+def test_partial_findings_keep_inline_suppression(tmp_path):
+    source = tmp_path / "server.py"
+    source.write_text(
+        "import os\nos.system('echo hi')  # mcp-auditor: ignore\n", encoding="utf-8"
+    )
+    output = tmp_path / "result.sarif"
+    analyzer = Analyzer()
+    failure = ScanResult(
+        file_path=str(source), parse_status="failed", parse_warning="analysis failed"
+    )
+    with (
+        patch.object(analyzer._desc_analyzer, "analyze", return_value=failure),
+        patch("mcp_auditor.analyzer.Analyzer", return_value=analyzer),
+    ):
+        result = CliRunner().invoke(
+            main, [str(source), "--format", "sarif", "-o", str(output), "--fail-on", "none"]
+        )
+
+    assert result.exit_code == 3
+    findings = json.loads(output.read_text(encoding="utf-8"))["runs"][0]["results"]
+    assert findings and findings[0]["suppressions"][0]["kind"] == "inSource"
+
+
+def test_cli_usage_errors_keep_click_exit_code(tmp_path):
+    source = tmp_path / "server.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+
+    result = CliRunner().invoke(main, [str(source), "--fail-on", "invalid"])
+
+    assert result.exit_code == 2
 
 
 @pytest.mark.parametrize("failure", ["missing", "encoding", "permission"])

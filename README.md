@@ -88,6 +88,24 @@ severity causes a non-zero exit code — only reachable-or-unknown findings
 (P1-3) at or above the threshold count. `none` disables the finding gate;
 an incomplete scan can still fail.
 
+Both CLI commands return `0` for a complete scan below the finding threshold,
+`1` when a complete scan meets the threshold, and `3` when required native
+source analysis is incomplete. Exit `3` takes precedence even with
+`--fail-on none`; Click continues to use `2` for usage errors. A complete
+`--write-baseline` run exits `0` without applying the finding gate; an
+incomplete scan cannot be written as a baseline.
+
+Single-file reports retain available findings and mark incomplete analysis.
+SARIF output includes `invocations[].executionSuccessful`, a `scanStatus`
+property, and execution notifications for incomplete analyses. The bundled
+schema checks a subset of SARIF, not complete SARIF or GitHub compatibility.
+
+For directory scans, any incomplete file or directory-discovery error makes
+the overall scan incomplete: the status is `partial` if some work completed
+or produced findings, otherwise `failed`. Individual HTML reports are still
+written, but comparison, attack-surface, and metrics reports are not updated
+for an incomplete scan; existing copies in the output directory may be stale.
+
 ### Python API
 
 Use `Analyzer.scan()` to inspect completion separately from findings:
@@ -109,13 +127,14 @@ analyses are required; each has an ID, status, `required` flag, and messages.
 Statuses are `complete`, `partial`, `failed`, `skipped`, and `unsupported`.
 An optional, unrequested LLM phase is `skipped` and does not make a completed
 native scan incomplete. A requested LLM failure currently propagates as an
-exception rather than returning a partial enrichment result.
+exception rather than returning a partial enrichment result, including when
+source analysis was incomplete.
 
 `Analyzer.analyze()` retains its list return for complete scans. For an
 incomplete scan it raises `IncompleteScanError`, whose `result` attribute
-contains the status, warnings, and any partial findings. The CLI currently
-fails on this exception without producing an incomplete report; structured
-CLI and action handling of incomplete scans is not yet available.
+contains the status, warnings, and any partial findings. The action wrapper
+does not yet preserve the distinct incomplete exit code or reliably aggregate
+incomplete status across its SARIF output.
 
 ### Suppressing known findings
 
