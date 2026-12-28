@@ -651,6 +651,117 @@ def fetch(url: str) -> str:
         assert len(ssrf) == 1, f"Expected 1 SSRF finding, got {len(ssrf)}"
 
 
+class TestHTTPURLReachability:
+    @pytest.mark.parametrize(
+        ("call", "reachability"),
+        [
+            ('requests.request("GET", url)', "reachable"),
+            ('requests.request(method="GET", url=url)', "reachable"),
+            ('requests.request("GET", url=url)', "reachable"),
+            ('req.request("GET", url)', "reachable"),
+            ('send("GET", url)', "reachable"),
+            ('httpx.request("GET", url)', "reachable"),
+            ('http_send(method="GET", url=url)', "reachable"),
+            ('session.request("GET", url)', "reachable"),
+            ('client.request(method="GET", url=url)', "reachable"),
+            ('async_client.request("GET", url=url)', "reachable"),
+            ("requests.get(url=url)", "reachable"),
+            ("client.get(url=url)", "reachable"),
+            ('requests.request(url, "https://example.test")', "constant"),
+            ('requests.request(method=url, url="https://example.test")', "constant"),
+            ('requests.get("https://example.test")', "constant"),
+            ('requests.request("GET")', "unknown"),
+            ('requests.request("GET", *parts)', "unknown"),
+            ('requests.request(*parts, url="https://example.test")', "unknown"),
+            ('requests.get("https://example.test", **options)', "unknown"),
+            ('requests.get("https://example.test", url=url)', "unknown"),
+        ],
+    )
+    def test_selects_url_argument(self, tmp_path, call, reachability):
+        source = f"""\
+import requests
+import requests as req
+import httpx
+from requests import request as send
+from httpx import request as http_send
+
+@mcp.tool()
+def fetch(url):
+    session = requests.Session()
+    client = httpx.Client()
+    async_client = httpx.AsyncClient()
+    return {call}
+"""
+        path = tmp_path / "server.py"
+        path.write_text(source, encoding="utf-8")
+        result = extractor.analyze(str(path))
+        findings = [f for f in result.findings if f.rule_id == "MCP-SSRF-001"]
+        assert result.parse_status == "ok"
+        assert len(findings) == 1
+        assert findings[0].location == f"{path}:12"
+        assert findings[0].reachability == reachability
+
+    @pytest.mark.parametrize(
+        ("expression", "reachability"),
+        [
+            ('f"https://{url}"', "reachable"),
+            ('"https://" + url', "reachable"),
+            ('f"https://{hostname}"', "unknown"),
+            ('"https://" + hostname', "unknown"),
+            ('f"https://{get_hostname()}"', "unknown"),
+            ('f"https://{42:{width}}"', "unknown"),
+            ('f"https://{\'example.test\'}"', "constant"),
+            ('"https://" + "example.test"', "constant"),
+        ],
+    )
+    def test_dynamic_url_expressions_are_not_assumed_constant(
+        self, tmp_path, expression, reachability
+    ):
+        source = f"""\
+import requests
+
+@mcp.tool()
+def fetch(url):
+    return requests.get({expression})
+"""
+        path = tmp_path / "server.py"
+        path.write_text(source, encoding="utf-8")
+        result = extractor.analyze(str(path))
+        findings = [f for f in result.findings if f.rule_id == "MCP-SSRF-001"]
+        assert result.parse_status == "ok"
+        assert len(findings) == 1
+        assert findings[0].location == f"{path}:5"
+        assert findings[0].reachability == reachability
+
+    @pytest.mark.parametrize(
+        ("expression", "reachability"),
+        [
+            ('f"echo {value}"', "unknown"),
+            ('"echo " + value', "unknown"),
+            ('f"echo {command}"', "reachable"),
+            ('"echo " + "fixed"', "constant"),
+        ],
+    )
+    def test_shared_classification_for_command_sink(
+        self, tmp_path, expression, reachability
+    ):
+        source = f"""\
+import os
+
+@mcp.tool()
+def run(command):
+    os.system({expression})
+"""
+        path = tmp_path / "server.py"
+        path.write_text(source, encoding="utf-8")
+        result = extractor.analyze(str(path))
+        findings = [f for f in result.findings if f.rule_id == "MCP-CMI-001"]
+        assert result.parse_status == "ok"
+        assert len(findings) == 1
+        assert findings[0].location == f"{path}:5"
+        assert findings[0].reachability == reachability
+
+
 class TestNonLiteralShell:
     """Non-literal shell= arguments must be flagged at EXPERIMENTAL, not dropped."""
 
