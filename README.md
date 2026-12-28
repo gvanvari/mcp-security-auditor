@@ -108,6 +108,12 @@ other sinks. More findings may consequently meet the failure threshold or have
 different confidence; unknown means review is needed, not that an exploitable
 flow has been established.
 
+Distinct AST rules on the same line are retained, so reports may contain more
+findings and CI outcomes may change. The extractor distinguishes evidence for
+the same rule and line, but file-level deduplication can merge separate calls
+with identical evidence on that line. The combined analyzer still keeps only
+the first finding for each rule and line, even when its evidence differs.
+
 Both CLI commands return `0` for a complete scan below the finding threshold,
 `1` when a complete scan meets the threshold, and `3` when required native
 source analysis is incomplete. Exit `3` takes precedence even with

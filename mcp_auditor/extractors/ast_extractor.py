@@ -34,6 +34,7 @@ from .threat_vector import (
 # and parsed — a huge file (accidentally vendored data, a malicious oversized
 # payload) should produce a clear warning, not an unbounded-memory hang.
 _MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
+_HTTP_METHODS = {"get", "post", "put", "patch", "delete", "request"}
 
 
 # ---------------------------------------------------------------------------
@@ -731,7 +732,6 @@ def _detect_http_calls(
     """
     findings: list[ThreatVector] = []
 
-    HTTP_METHODS = {"get", "post", "put", "patch", "delete", "request"}
     HTTP_MODULES = {"requests", "httpx"}
 
     for node in ast.walk(tree):
@@ -740,7 +740,7 @@ def _detect_http_calls(
 
         # Pattern 1 + 2: module.method(...) — direct, aliased, or from-import
         for module in HTTP_MODULES:
-            for method in HTTP_METHODS:
+            for method in _HTTP_METHODS:
                 matched = _is_attr_call(node, module, method) or (
                     import_map is not None and import_map.matches(node, module, method)
                 )
@@ -773,7 +773,7 @@ def _detect_http_calls(
             and isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
             and node.func.value.id in http_client_locals
-            and node.func.attr in HTTP_METHODS
+            and node.func.attr in _HTTP_METHODS
         ):
             instance_name = node.func.value.id
             method = node.func.attr
@@ -814,8 +814,8 @@ def _detect_url_param_forwarding(
         async def convert_to_markdown(uri: str) -> str:
             return MarkItDown().convert_uri(uri).markdown
 
-    Direct HTTP library calls (requests.*, httpx.*) are already caught by
-    _detect_http_calls.  This rule catches library-mediated fetches where a
+    Direct HTTP library and recognized client calls are already caught by
+    _detect_http_calls. This rule catches library-mediated fetches where a
     url/uri argument is delegated to an opaque third-party object method.
 
     These are always reachable by definition (the pattern requires a param to
@@ -825,6 +825,7 @@ def _detect_url_param_forwarding(
 
     URL_LIKE_PARAMS = {"url", "uri", "href", "link", "endpoint"}
     KNOWN_HTTP_MODULES = {"requests", "httpx", "urllib"}
+    http_client_locals = _collect_http_client_locals(tree, import_map)
 
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -843,8 +844,7 @@ def _detect_url_param_forwarding(
             if not isinstance(child.func, ast.Attribute):
                 continue
 
-            # Skip calls that are direct HTTP library calls — already handled
-            # by _detect_http_calls. Resolve aliases so `req.get` is also skipped.
+            # Skip calls already handled by _detect_http_calls.
             if isinstance(child.func.value, ast.Name):
                 callee_local = child.func.value.id
                 resolved = (
@@ -852,7 +852,9 @@ def _detect_url_param_forwarding(
                     if import_map is not None
                     else callee_local
                 )
-                if resolved in KNOWN_HTTP_MODULES:
+                if resolved in KNOWN_HTTP_MODULES or (
+                    callee_local in http_client_locals and child.func.attr in _HTTP_METHODS
+                ):
                     continue
 
             for arg in child.args:
@@ -965,9 +967,8 @@ class ASTExtractor:
         import_map = _ImportMap(tree)
 
         # --- Per-function pass: taint-aware for @mcp.tool() functions ---
-        # Track lines already covered so we don't double-emit from the
-        # file-level pass below.
-        covered_lines: set[int] = set()
+        # Keep taint-aware findings when the file-level pass sees the same sink.
+        covered_findings: set[tuple[str, str, str]] = set()
 
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -992,13 +993,9 @@ class ASTExtractor:
 
             for f in func_findings:
                 findings.append(f)
-                # Extract line number from "path:N" location string
-                try:
-                    covered_lines.add(int(f.location.rsplit(":", 1)[-1]))
-                except ValueError:
-                    pass
+                covered_findings.add((f.rule_id, f.location, f.evidence))
 
-        # --- File-level pass: no taint context, skip already-covered lines ---
+        # --- File-level pass: no taint context, skip already-covered findings ---
         # Catches dangerous calls outside @mcp.tool() scope.
         http_client_locals_file = _collect_http_client_locals(tree, import_map)
         all_findings: list[ThreatVector] = []
@@ -1009,24 +1006,17 @@ class ASTExtractor:
         all_findings.extend(_detect_http_calls(tree, file_path, None, import_map, http_client_locals_file))  # type: ignore[arg-type]
 
         for f in all_findings:
-            try:
-                lineno = int(f.location.rsplit(":", 1)[-1])
-            except ValueError:
-                lineno = -1
-            if lineno not in covered_lines:
+            key = (f.rule_id, f.location, f.evidence)
+            if key not in covered_findings:
                 findings.append(f)
-                covered_lines.add(lineno)
+                covered_findings.add(key)
 
-        # _detect_url_param_forwarding is always reachable by construction;
-        # de-dup against covered_lines so aliased http calls don't produce duplicates.
+        # _detect_url_param_forwarding is always reachable by construction.
         for f in _detect_url_param_forwarding(tree, file_path, import_map):
-            try:
-                lineno = int(f.location.rsplit(":", 1)[-1])
-            except ValueError:
-                lineno = -1
-            if lineno not in covered_lines:
+            key = (f.rule_id, f.location, f.evidence)
+            if key not in covered_findings:
                 findings.append(f)
-                covered_lines.add(lineno)
+                covered_findings.add(key)
 
         return ScanResult(
             file_path=file_path,
