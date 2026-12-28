@@ -3,7 +3,9 @@
 [![CI](https://github.com/gvanvari/mcp-security-auditor/actions/workflows/ci.yml/badge.svg)](https://github.com/gvanvari/mcp-security-auditor/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Static security analysis for Model Context Protocol (MCP) servers. Finds supply chain threats — tool poisoning, SSRF, command injection, secret exposure — before a malicious MCP reaches your agent pipeline.
+Static security analysis for Model Context Protocol (MCP) servers. Identifies
+Python source patterns associated with risks such as tool poisoning, SSRF,
+command injection, and secret exposure.
 
 **[Architecture & Demo →](https://gvanvari.github.io/mcp-security-auditor/)** (GitHub Pages)
 
@@ -14,10 +16,15 @@ Static security analysis for Model Context Protocol (MCP) servers. Finds supply 
 Three-phase pipeline, no network required for Phase 1–2:
 
 1. **AST extraction** — deterministic Python AST scan, no LLM. Detects dangerous code patterns (subprocess injection, env var exposure, outbound HTTP calls, eval/exec).
-2. **KB routing** — matches findings to a rule knowledge base mapped to OWASP LLM Top 10 and MITRE ATT&CK.
-3. **LLM reasoning** (optional) — Claude analyses multi-vector chains the rules alone can't resolve.
+2. **KB routing** — matches findings to a rule knowledge base with OWASP LLM and CWE references.
+3. **LLM reasoning** (optional) — Claude provides context for individual eligible findings.
 
 Output: HTML, Markdown, or SARIF reports.
+
+Analysis uses static patterns and limited, intra-function reachability
+heuristics; it does not execute the target code or establish exploitability.
+Unsupported code patterns and runtime behavior may be missed. Findings require
+review, and no findings do not establish that a server is safe.
 
 ---
 
@@ -66,8 +73,11 @@ mcp-auditor path/to/mcp_server.py --baseline .mcp-auditor-baseline
 
 ### LLM enrichment
 
-When `--llm` is passed, the auditor runs a third phase where Claude analyses
-multi-vector threat chains that deterministic rules alone cannot resolve.
+When `--llm` is passed, Claude analyzes eligible findings individually; the
+auditor does not combine them into multi-vector chain analyses. Extracted
+evidence and context, which may contain source snippets, are sent to Anthropic.
+Model responses can be inaccurate or influenced by untrusted content and need
+independent review.
 
 **The API key is read from the `ANTHROPIC_API_KEY` environment variable —
 there is no `--api-key` flag.** The flag is intentionally absent to prevent
@@ -148,6 +158,10 @@ exit-code check:
   fail CI. Baseline entries are fingerprinted on rule id + location + evidence,
   so a finding that moves or changes is treated as new.
 
+These controls apply to the single-file CLI and GitHub Action.
+`mcp-auditor-all` does not currently apply inline ignores or baselines; its
+reports, including the attack-surface map, use the original findings.
+
 ---
 
 ## GitHub Action
@@ -211,7 +225,10 @@ then explicitly restores the failed outcome. Do not upload an empty
 
 ---
 
-## Threat coverage
+## Example rule categories
+
+These are rule metadata, not claims of comprehensive coverage or framework
+compliance.
 
 | KB Rule               | Threat                                                       | OWASP LLM |
 | --------------------- | ------------------------------------------------------------ | --------- |
@@ -234,14 +251,16 @@ Key finding: `MCP-TPA-001 CRITICAL` — hidden instructions in the tool docstrin
 
 ---
 
-## Real-world eval
+## Historical real-world examples
 
-Tested against production MCPs with known CVEs:
+These recorded static-scan examples may not reflect current scanner or target
+versions. An advisory reference does not establish that the scanned revision
+was affected, and a finding is not proof of exploitability.
 
-| Target                                            | Advisory                       | Expected rule  | Result                                                                                                    |
+| Target                                            | Context                        | Expected rule  | Historical observation                                                                                   |
 | ------------------------------------------------- | ------------------------------ | -------------- | --------------------------------------------------------------------------------------------------------- |
-| `modelcontextprotocol/servers` — `mcp-server-git` | CVE-2025-68144/68145           | `MCP-CMI-002`  | 0 findings on this clean revision — precision is tracked in corpus metrics below, not a universal zero-FP claim |
-| `microsoft/markitdown` — `markitdown-mcp`         | Unpatched SSRF (VulnerableMCP) | `MCP-SSRF-001` | ✅ `MCP-SSRF-001 HIGH` — unvalidated URI parameter forwarded to outbound HTTP call                        |
+| `modelcontextprotocol/servers` — `mcp-server-git` | CVE-2025-68144/68145           | `MCP-CMI-002`  | 0 findings reported for the scanned revision                                                            |
+| `microsoft/markitdown` — `markitdown-mcp`         | SSRF scenario (VulnerableMCP)  | `MCP-SSRF-001` | `MCP-SSRF-001 HIGH` reported for a URI parameter forwarded to an outbound HTTP call                       |
 
 The markitdown finding required extending the AST extractor — the initial scan missed the SSRF because the HTTP call is mediated through a third-party library method rather than a direct `requests.get()`. See [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) → "Known Extractor Gaps".
 
@@ -249,38 +268,19 @@ The markitdown finding required extending the AST extractor — the initial scan
 
 ## Precision & recall
 
-Measured against [`eval/corpus`](eval/corpus) — 7 files with intentionally planted
-vulnerabilities plus 5 benign fixtures (a clean tool, a contact-info
-docstring, a self-describing notification tool, a hardcoded-key env read,
-and a hardcoded-URL HTTP call) — via `mcp-auditor-all eval/corpus`, which
-renders the full breakdown to
-[`eval/results/corpus/metrics-report.html`](eval/results/corpus/metrics-report.html):
+The [`eval/corpus`](eval/corpus) fixtures and
+[`EXPECTED.yaml`](eval/corpus/EXPECTED.yaml) support regression checks.
+The [historical metrics report](eval/results/corpus/metrics-report.html) and
+any precision or recall figures it contains are **provisional**, not validated
+finding-level accuracy estimates.
 
-| Metric        | Value | Detail                        |
-| ------------- | ----- | ------------------------------ |
-| Recall        | 100%  | 15/15 planted vulnerabilities detected |
-| Precision     | 78.9% | 15 TP / 19 total findings (4 FP) |
-| FP rate       | 80%   | 4/5 benign fixtures fired at least one finding |
-
-Recall is perfect on this corpus — every planted vulnerability fires.
-Precision is dragged down almost entirely by one rule: `MCP-SHADOW-001`'s
-weak email/phone/`send_*` indicators (33.3% precision, 1 TP / 3 total) —
-these are deliberately downgraded to LOW/EXPERIMENTAL rather than suppressed
-outright, since a bare contact string can co-occur with real shadowing.
-`MCP-SEC-001` and `MCP-SSRF-001` each sit at 66.7% precision from
-constant-reachability findings (hardcoded env keys / hardcoded URLs) — the
-`reachability: constant` classification means they never fail CI (see
-`--fail-on` above) but are still reported, which is why they count against
-precision here. Every other rule (command injection, eval/exec, tool
-poisoning, rug pull) is 100%/100%.
-
-Known false-positive sources today: benign environment-variable reads,
-hardcoded outbound HTTP calls, and contact strings (email/phone/tool-name
-references) in docstrings. These are surfaced as lower-confidence
-informational context unless structural cross-tool override phrasing or
-attacker-controlled input is also present — see
-[`eval/corpus/EXPECTED.yaml`](eval/corpus/EXPECTED.yaml) for the fixtures
-that pin this down as a regression test.
+The current evaluator matches rule IDs within each file, not findings to
+expectations one-to-one or by line. One detected rule can satisfy multiple
+expectations, and extra findings of the same expected rule are not counted as
+unexpected. Files without expectations are also treated like benign fixtures.
+Unexpected findings require manual triage; they are not automatically false
+positives. Results need reviewed ground truth and one-to-one matching before
+supporting finding-level accuracy claims.
 
 ---
 

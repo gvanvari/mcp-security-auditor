@@ -1,15 +1,13 @@
 """
 AttackSurfaceReporter — P2-7 attack-surface map (code-KB bridge).
 
-Reports are per-finding; this renders a per-package overview instead: for
-each @mcp.tool() entry point, which sinks (from the P1-1 reachability graph)
-it reaches, and a trust level derived from that. Same package walk as
-scan_all (P2-1) — this is the entry-point / import-graph analogue for the
-MCP tool-call attack surface rather than a general import graph.
+Reports are per-finding; this renders a per-package overview of findings
+attributed to @mcp.tool() entry points and their heuristic reachability.
+It does not establish that a tool is safe or that a flow is exploitable.
 
 Attribution is line-range containment: a finding's "file:line" location
 falls inside an entry point's [lineno, end_lineno] span. Findings outside
-every entry point's span (module-level code) are reported separately.
+every entry point's span are reported separately.
 """
 
 from __future__ import annotations
@@ -20,30 +18,32 @@ from typing import Dict, List
 from mcp_auditor.extractors.entry_points import EntryPointExtractor, ToolEntryPoint
 from mcp_auditor.extractors.threat_vector import EnrichedFinding, Severity
 
-_TRUST_HIGH_RISK = "🔴 High-risk"
-_TRUST_REVIEW = "🟡 Review"
-_TRUST_TRUSTED = "🟢 Trusted"
+_STATUS_HIGH_RISK = "🔴 High-risk"
+_STATUS_REVIEW = "🟡 Review"
+_STATUS_NO_FINDINGS = "No findings detected"
+_STATUS_SUPPRESSED_ONLY = "Suppressed findings only"
 
 _DANGEROUS_SEVERITIES = {Severity.CRITICAL, Severity.HIGH}
 
 
-def _trust_level(findings: List[EnrichedFinding]) -> str:
+def _finding_status(findings: List[EnrichedFinding]) -> str:
     """
-    🔴 High-risk — reaches a non-suppressed CRITICAL/HIGH sink with a
-                   confirmed (reachable) data flow from a tool parameter.
-    🟡 Review    — reaches a sink, but at lower severity or with an
-                   unconfirmed (constant/unknown) data flow.
-    🟢 Trusted   — reaches no sinks at all.
+    Summarize attributed findings without treating their absence as trust.
+
+    High-risk requires an unsuppressed CRITICAL/HIGH finding marked reachable;
+    other unsuppressed findings require review. Reachability is heuristic.
     """
+    if not findings:
+        return _STATUS_NO_FINDINGS
     live = [f for f in findings if not f.suppressed]
     if not live:
-        return _TRUST_TRUSTED
+        return _STATUS_SUPPRESSED_ONLY
     if any(
         f.vector.reachability == "reachable" and f.vector.severity in _DANGEROUS_SEVERITIES
         for f in live
     ):
-        return _TRUST_HIGH_RISK
-    return _TRUST_REVIEW
+        return _STATUS_HIGH_RISK
+    return _STATUS_REVIEW
 
 
 def _finding_line(finding: EnrichedFinding) -> int:
@@ -68,9 +68,9 @@ class AttackSurfaceReporter:
         extractor = EntryPointExtractor()
         lines: List[str] = ["# Attack Surface Map", ""]
         lines.append(
-            "Every `@mcp.tool()` entry point in this package, the sinks it "
-            "reaches (P1-1 reachability graph), and a trust level derived "
-            "from the most dangerous confirmed flow."
+            "Detected tool entry points and findings attributed by source-line "
+            "range. Categories summarize unsuppressed findings and heuristic "
+            "reachability; they do not establish trust or absence of risk."
         )
         lines.append("")
 
@@ -85,7 +85,7 @@ class AttackSurfaceReporter:
 
             lines.append(f"## `{rel_path}`")
             lines.append("")
-            lines.append("| Tool | Parameters | Reachable Sinks | Trust Level |")
+            lines.append("| Tool | Parameters | Attributed Findings | Summary |")
             lines.append("|------|------------|------------------|-------------|")
 
             attributed_lines: set[int] = set()
@@ -103,23 +103,22 @@ class AttackSurfaceReporter:
                 else:
                     sinks = "—"
 
-                trust = _trust_level(ep_findings)
+                status = _finding_status(ep_findings)
                 total_entry_points += 1
-                if trust == _TRUST_HIGH_RISK:
+                if status == _STATUS_HIGH_RISK:
                     total_high_risk += 1
 
-                lines.append(f"| `{ep.name}` | {params} | {sinks} | {trust} |")
+                lines.append(f"| `{ep.name}` | {params} | {sinks} | {status} |")
 
             lines.append("")
 
-            # Findings that fall outside every entry point's line range —
-            # module-level code, not reachable from a specific tool call.
+            # Findings outside every entry point's line range are unattributed.
             unattributed = [
                 f for f in findings if _finding_line(f) not in attributed_lines
             ]
             if unattributed:
                 lines.append(
-                    "_Module-level findings (not attributable to a specific tool):_"
+                    "_Findings outside tool line ranges (not attributed to a specific tool):_"
                 )
                 for f in sorted(unattributed, key=lambda f: f.vector.rule_id):
                     lines.append(f"- `{f.vector.rule_id}` at `{f.vector.location}`")
