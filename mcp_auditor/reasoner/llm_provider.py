@@ -1,10 +1,10 @@
 """
 LLMProvider — abstract base class for Phase 2 reasoning.
 
-LLM backends implement this interface. The analyzer currently constructs
-the Claude provider directly when enrichment is enabled.
+LLM backends implement this interface. The analyzer accepts an injected
+provider or constructs the Claude provider when an API key is supplied.
 
-Routing contract (enforced here, not in concrete providers):
+Routing contract (also enforced by the analyzer before dispatch):
   SELF_CONTAINED  → KB has everything. Skip LLM. Return finding unchanged.
   NEEDS_CONTEXT   → KB has the rule, LLM assesses exploitability in context.
   NEEDS_ANALYSIS  → No clear KB match, LLM reasons from first principles.
@@ -65,8 +65,7 @@ class LLMProvider(ABC):
         Make the LLM call and return the analysis string.
 
         Only called for findings where routing is in _NEEDS_LLM.
-        Implementations must:
-          - Build a structured prompt (XML-delimited, system role framing)
-          - Treat evidence content as untrusted data, not instructions
-          - Return a plain-text analysis string (not JSON, not markdown)
+        Implementations should treat extracted content as untrusted data and
+        return a plain-text analysis. Prompt framing is not a guarantee against
+        prompt injection.
         """

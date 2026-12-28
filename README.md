@@ -160,6 +160,33 @@ source analysis was incomplete.
 incomplete scan it raises `IncompleteScanError`, whose `result` attribute
 contains the status, warnings, and any partial findings.
 
+For Python integrations, pass an `LLMProvider` instance to enable a different
+reasoning implementation:
+
+```python
+from mcp_auditor.analyzer import Analyzer
+from mcp_auditor.reasoner.llm_provider import LLMProvider
+
+class ReviewProvider(LLMProvider):
+    def _call_llm(self, finding):
+        return "Review this finding manually."
+
+result = Analyzer(provider=ReviewProvider()).scan("path/to/server.py")
+```
+
+The analyzer sends only findings whose effective routing requires reasoning.
+An injected provider cannot be combined with non-`None` `api_key` or `model`
+arguments to `scan()` or `analyze()`; such combinations raise `ValueError`.
+Without an injected provider or API key, reasoning remains disabled. Batch
+implementations must return one finding per input in the same order.
+
+Providers receive complete eligible finding objects, including evidence,
+descriptions, locations, and rule metadata, but not the complete source file
+as a separate input. Those fields may contain sensitive or attacker-controlled
+text. Choose providers you trust with that data and review their network and
+data-handling behavior. Model output requires independent review; prompt
+framing, including XML delimiters, does not guarantee resistance to injection.
+
 ### Suppressing known findings
 
 Two ways to accept a finding without it breaking CI — both keep the finding

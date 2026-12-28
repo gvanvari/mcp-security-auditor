@@ -13,10 +13,12 @@ Test classes:
 
 from __future__ import annotations
 
+import socket
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from mcp_auditor.analyzer import Analyzer
 from mcp_auditor.extractors.threat_vector import (
     Confidence,
     EnrichedFinding,
@@ -29,6 +31,7 @@ from mcp_auditor.reasoner.claude_provider import (
     _SYSTEM_PROMPT,
     _build_prompt,
 )
+from mcp_auditor.reasoner.llm_provider import LLMProvider
 
 
 # ---------------------------------------------------------------------------
@@ -313,3 +316,176 @@ class TestAnalyzeBatch:
     def test_empty_batch_returns_empty(self):
         results = self.provider.analyze_batch([])
         assert results == []
+
+
+class _RecordingProvider(LLMProvider):
+    def __init__(self):
+        self.batches = []
+        self.calls = []
+
+    def analyze_batch(self, findings):
+        self.batches.append(list(findings))
+        return super().analyze_batch(findings)
+
+    def _call_llm(self, finding):
+        self.calls.append(finding)
+        return "local test analysis"
+
+
+@pytest.fixture
+def mixed_routing_source(tmp_path):
+    source = tmp_path / "server.py"
+    source.write_text(
+        f"open({str(tmp_path / 'executed')!r}, 'w').write('executed')\n"
+        "source_only_value = 'not-a-real-secret'\n"
+        "import os\n"
+        "import requests\n"
+        "@mcp.tool()\n"
+        "def run(command, url):\n"
+        "    os.system(command)\n"
+        "    requests.get(url)\n",
+        encoding="utf-8",
+    )
+    return source
+
+
+class TestAnalyzerProviderSelection:
+    def test_injected_provider_receives_only_eligible_findings(
+        self, mixed_routing_source, monkeypatch
+    ):
+        def reject_network(*args, **kwargs):
+            raise AssertionError("Static analysis attempted network access")
+
+        monkeypatch.setattr(socket, "getaddrinfo", reject_network)
+        monkeypatch.setattr(socket.socket, "connect", reject_network)
+        monkeypatch.setattr(socket.socket, "connect_ex", reject_network)
+        provider = _RecordingProvider()
+
+        with patch("mcp_auditor.reasoner.claude_provider.ClaudeProvider") as claude:
+            result = Analyzer(provider=provider).scan(str(mixed_routing_source))
+
+        claude.assert_not_called()
+        assert result.status == "complete"
+        assert result.analyses[-1].status == "complete"
+        assert result.analyses[-1].required
+        by_rule = {finding.vector.rule_id: finding for finding in result.findings}
+        assert set(by_rule) == {"MCP-CMI-001", "MCP-SSRF-001"}
+        assert by_rule["MCP-CMI-001"].effective_routing == "SELF_CONTAINED"
+        assert by_rule["MCP-SSRF-001"].llm_analysis == "local test analysis"
+        assert by_rule["MCP-CMI-001"].llm_analysis is None
+        assert [[f.vector.rule_id for f in batch] for batch in provider.batches] == [
+            ["MCP-SSRF-001"]
+        ]
+        assert [f.vector.rule_id for f in provider.calls] == ["MCP-SSRF-001"]
+        assert "not-a-real-secret" not in provider.calls[0].model_dump_json()
+        assert not (mixed_routing_source.parent / "executed").exists()
+
+    def test_default_scan_does_not_construct_claude(self, mixed_routing_source, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "unused-test-key")
+        with patch("mcp_auditor.reasoner.claude_provider.ClaudeProvider") as claude:
+            result = Analyzer().scan(str(mixed_routing_source))
+
+        claude.assert_not_called()
+        assert result.analyses[-1].status == "skipped"
+        assert not result.analyses[-1].required
+        assert all(f.llm_analysis is None for f in result.findings)
+
+    @pytest.mark.parametrize("model", [None, "custom-model"])
+    def test_api_key_selects_default_claude(self, mixed_routing_source, model):
+        provider = _RecordingProvider()
+        settings = {"api_key": "test-key"}
+        if model is not None:
+            settings["model"] = model
+        with patch(
+            "mcp_auditor.reasoner.claude_provider.ClaudeProvider", return_value=provider
+        ) as claude:
+            result = Analyzer().scan(str(mixed_routing_source), **settings)
+
+        claude.assert_called_once_with(
+            api_key="test-key", model=model if model is not None else "claude-haiku-4-5"
+        )
+        assert result.analyses[-1].status == "complete"
+        assert [f.vector.rule_id for f in provider.calls] == ["MCP-SSRF-001"]
+
+    def test_list_api_uses_injected_provider(self, mixed_routing_source):
+        provider = _RecordingProvider()
+
+        findings = Analyzer(provider=provider).analyze(str(mixed_routing_source))
+
+        assert any(f.llm_analysis == "local test analysis" for f in findings)
+        assert [f.vector.rule_id for f in provider.calls] == ["MCP-SSRF-001"]
+
+    def test_batch_results_are_reinserted_at_their_original_positions(self, tmp_path):
+        source = tmp_path / "server.py"
+        source.write_text(
+            "import os\n"
+            "import requests\n"
+            "@mcp.tool()\n"
+            "def run(command, url, key):\n"
+            "    os.system(command)\n"
+            "    requests.get(url)\n"
+            "    os.getenv(key)\n",
+            encoding="utf-8",
+        )
+        provider = _RecordingProvider()
+        with patch.object(provider, "_call_llm", side_effect=lambda f: f.vector.rule_id):
+            result = Analyzer(provider=provider).scan(str(source))
+
+        assert {f.vector.rule_id: f.llm_analysis for f in result.findings} == {
+            "MCP-CMI-001": None,
+            "MCP-SSRF-001": "MCP-SSRF-001",
+            "MCP-SEC-001": "MCP-SEC-001",
+        }
+
+    def test_effective_routing_controls_provider_dispatch(self, tmp_path):
+        source = tmp_path / "server.py"
+        source.write_text("import os\nos.system(command)\n", encoding="utf-8")
+        provider = _RecordingProvider()
+
+        result = Analyzer(provider=provider).scan(str(source))
+
+        assert result.findings[0].routing == "SELF_CONTAINED"
+        assert result.findings[0].effective_routing == "NEEDS_CONTEXT"
+        assert provider.calls == [result.findings[0].model_copy(update={"llm_analysis": None})]
+
+    @pytest.mark.parametrize("method", ["scan", "analyze"])
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {"api_key": "test-key"},
+            {"api_key": ""},
+            {"model": "claude-haiku-4-5"},
+            {"model": "custom-model"},
+        ],
+    )
+    def test_injected_provider_conflicts_with_claude_settings(
+        self, mixed_routing_source, method, settings
+    ):
+        analyzer = Analyzer(provider=_RecordingProvider())
+        with pytest.raises(ValueError, match="provider"):
+            getattr(analyzer, method)(str(mixed_routing_source), **settings)
+
+    def test_injected_provider_error_propagates(self, mixed_routing_source):
+        provider = _RecordingProvider()
+        with patch.object(provider, "_call_llm", side_effect=RuntimeError("provider failed")):
+            with pytest.raises(RuntimeError, match="provider failed"):
+                Analyzer(provider=provider).scan(str(mixed_routing_source))
+
+    @pytest.mark.parametrize("multiplier", [0, 2])
+    def test_incorrect_batch_size_is_not_silently_accepted(self, mixed_routing_source, multiplier):
+        provider = _RecordingProvider()
+        with patch.object(provider, "analyze_batch", side_effect=lambda findings: findings * multiplier):
+            with pytest.raises(ValueError, match="one finding per eligible finding"):
+                Analyzer(provider=provider).scan(str(mixed_routing_source))
+
+    def test_injected_provider_skipped_when_extraction_fails(self, tmp_path):
+        source = tmp_path / "invalid.py"
+        source.write_text("def broken(:\n", encoding="utf-8")
+        provider = _RecordingProvider()
+
+        result = Analyzer(provider=provider).scan(str(source))
+
+        assert result.status == "failed"
+        assert result.analyses[-1].status == "skipped"
+        assert result.analyses[-1].required
+        assert not provider.batches
