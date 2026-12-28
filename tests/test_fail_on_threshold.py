@@ -9,6 +9,8 @@ Test classes:
 
 from __future__ import annotations
 
+import json
+import socket
 from pathlib import Path
 
 import pytest
@@ -150,3 +152,51 @@ class TestCLIFailOn:
         result = self.runner.invoke(main, [str(server), "--fail-on", "bogus"])
         assert result.exit_code != 0
         assert "Invalid value" in result.output or "invalid choice" in result.output.lower()
+
+    @pytest.mark.parametrize(
+        ("call", "threshold", "exit_code"),
+        [
+            ('requests.request("GET", url)', "high", 1),
+            ('requests.request("GET", url)', "none", 0),
+            ('requests.get(f"https://{hostname}")', "high", 1),
+            ('requests.get("https://example.test")', "high", 0),
+        ],
+    )
+    def test_http_url_findings_respect_threshold_without_executing_source(
+        self, tmp_path, monkeypatch, call, threshold, exit_code
+    ):
+        network_attempts = []
+
+        def reject_network(*args, **kwargs):
+            network_attempts.append(True)
+            raise AssertionError("Static analysis attempted network access")
+
+        monkeypatch.setattr(socket, "getaddrinfo", reject_network)
+        monkeypatch.setattr(socket.socket, "connect", reject_network)
+        monkeypatch.setattr(socket.socket, "connect_ex", reject_network)
+        marker = tmp_path / "executed"
+        server = tmp_path / "server.py"
+        report = tmp_path / "report.sarif"
+        server.write_text(
+            f"open({str(marker)!r}, 'w').write('executed')\n"
+            "import requests\n"
+            "@mcp.tool()\n"
+            "def fetch(url):\n"
+            f"    return {call}\n",
+            encoding="utf-8",
+        )
+        result = self.runner.invoke(
+            main,
+            [str(server), "--no-llm", "--format", "sarif", "--output", str(report),
+             "--fail-on", threshold],
+        )
+        assert result.exit_code == exit_code, result.output
+        sarif = json.loads(report.read_text(encoding="utf-8"))
+        findings = [
+            finding for finding in sarif["runs"][0]["results"]
+            if finding["ruleId"] == "MCP-SSRF-001"
+        ]
+        assert len(findings) == 1
+        assert findings[0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 5
+        assert not marker.exists()
+        assert not network_attempts

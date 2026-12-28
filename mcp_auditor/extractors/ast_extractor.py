@@ -210,6 +210,24 @@ class _TaintContext:
                 return True
         return False
 
+    @staticmethod
+    def _is_constant_expression(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, ast.JoinedStr):
+            return all(_TaintContext._is_constant_expression(value) for value in node.values)
+        if isinstance(node, ast.FormattedValue):
+            return (
+                _TaintContext._is_constant_expression(node.value)
+                and (node.format_spec is None or _TaintContext._is_constant_expression(node.format_spec))
+            )
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return (
+                _TaintContext._is_constant_expression(node.left)
+                and _TaintContext._is_constant_expression(node.right)
+            )
+        return False
+
     def classify(self, arg_node: ast.expr) -> str:
         """
         Classify one call argument AST node.
@@ -240,13 +258,13 @@ class _TaintContext:
                 return "constant"
             return "unknown"
 
-        # f-string: tainted if any tainted name appears in its values
-        if isinstance(arg_node, ast.JoinedStr):
-            return "reachable" if self._node_is_tainted(arg_node) else "constant"
-
-        # Binary concat (e.g. "prefix" + param): tainted if any node is
-        if isinstance(arg_node, ast.BinOp) and isinstance(arg_node.op, ast.Add):
-            return "reachable" if self._node_is_tainted(arg_node) else "constant"
+        # f-strings and concatenations can contain nonliteral, untracked values.
+        if isinstance(arg_node, ast.JoinedStr) or (
+            isinstance(arg_node, ast.BinOp) and isinstance(arg_node.op, ast.Add)
+        ):
+            if self._node_is_tainted(arg_node):
+                return "reachable"
+            return "constant" if self._is_constant_expression(arg_node) else "unknown"
 
         # Everything else (subscripts, call results, attribute chains, etc.)
         return "unknown"
@@ -676,6 +694,22 @@ def _detect_unsafe_deserialization(
     return findings
 
 
+def _http_url_argument(node: ast.Call, method: str) -> ast.expr | None:
+    if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+        keyword.arg is None for keyword in node.keywords
+    ):
+        return None
+
+    url_index = 1 if method == "request" else 0
+    positional = node.args[url_index] if len(node.args) > url_index else None
+    keywords = [keyword.value for keyword in node.keywords if keyword.arg == "url"]
+    if positional is not None and not keywords:
+        return positional
+    if positional is None and len(keywords) == 1:
+        return keywords[0]
+    return None
+
+
 def _detect_http_calls(
     tree: ast.Module,
     file_path: str,
@@ -712,7 +746,7 @@ def _detect_http_calls(
                 )
                 if not matched:
                     continue
-                arg_node = node.args[0] if node.args else None
+                arg_node = _http_url_argument(node, method)
                 reach = taint.classify(arg_node) if (taint and arg_node) else "unknown"
                 sev, conf = _adjust_for_reachability(Severity.HIGH, Confidence.PROPOSED, reach)
                 findings.append(ThreatVector(
@@ -743,7 +777,7 @@ def _detect_http_calls(
         ):
             instance_name = node.func.value.id
             method = node.func.attr
-            arg_node = node.args[0] if node.args else None
+            arg_node = _http_url_argument(node, method)
             reach = taint.classify(arg_node) if (taint and arg_node) else "unknown"
             sev, conf = _adjust_for_reachability(Severity.HIGH, Confidence.PROPOSED, reach)
             findings.append(ThreatVector(

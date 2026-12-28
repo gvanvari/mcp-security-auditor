@@ -98,6 +98,16 @@ severity causes a non-zero exit code — only reachable-or-unknown findings
 (P1-3) at or above the threshold count. `none` disables the finding gate;
 an incomplete scan can still fail.
 
+For supported `requests` and `httpx` module calls and recognized session/client
+methods, the HTTP heuristic checks the URL argument: the second positional
+argument to `request(method, url)`, the first to verb methods, or `url=`.
+Unpacked or ambiguous arguments are classified as unknown. F-strings and
+concatenations are constant only when their components are provably literal;
+otherwise untracked values are unknown. This shared classification also affects
+other sinks. More findings may consequently meet the failure threshold or have
+different confidence; unknown means review is needed, not that an exploitable
+flow has been established.
+
 Both CLI commands return `0` for a complete scan below the finding threshold,
 `1` when a complete scan meets the threshold, and `3` when required native
 source analysis is incomplete. Exit `3` takes precedence even with
