@@ -3,7 +3,7 @@ Analyzer — main orchestrator for the MCP Security Auditor pipeline.
 
 Phase 1: AST extraction (ASTExtractor + ToolDescriptionAnalyzer) — zero LLM
 Phase 2: KB routing (KBRouter) — enriches ThreatVectors with rule metadata
-Phase 3: LLM reasoning (ClaudeProvider) — only for NEEDS_* findings
+Phase 3: LLM reasoning (optional provider) — only for NEEDS_* findings
 Phase 4: Reporting (MarkdownReporter / SARIFReporter)
 
 Entry point: mcp-auditor CLI via click.
@@ -25,6 +25,7 @@ from mcp_auditor.kb.router import KBRouter
 from mcp_auditor.extractors.ast_extractor import ASTExtractor
 from mcp_auditor.extractors.threat_vector import EnrichedFinding, ScanResult, ThreatVector
 from mcp_auditor.extractors.tool_description_analyzer import ToolDescriptionAnalyzer
+from mcp_auditor.reasoner.llm_provider import LLMProvider
 from mcp_auditor.reporters.markdown_reporter import MarkdownReporter
 from mcp_auditor.reporters.sarif_reporter import SARIFReporter
 from mcp_auditor.reporters.html_reporter import HTMLReporter
@@ -105,27 +106,30 @@ class Analyzer:
     """
     Orchestrates all 4 phases for a single Python file.
 
-    Constructed without an API key — the LLM phase is optional and
-    only activated when api_key is provided to analyze().
+    An injected provider enables LLM reasoning. Otherwise it is optional and
+    activated when api_key is provided to scan() or analyze().
     """
 
-    def __init__(self, kb_dir: Optional[str] = None) -> None:
+    def __init__(
+        self, kb_dir: Optional[str] = None, *, provider: Optional[LLMProvider] = None
+    ) -> None:
         _kb_dir = Path(kb_dir) if kb_dir else Path(__file__).parent / "kb"
         self._router = KBRouter(kb_dir=_kb_dir)
         self._ast_extractor = ASTExtractor()
         self._desc_analyzer = ToolDescriptionAnalyzer()
+        self._provider = provider
 
     def analyze(
         self,
         file_path: str,
         api_key: Optional[str] = None,
-        model: str = "claude-haiku-4-5",
+        model: Optional[str] = None,
     ) -> List[EnrichedFinding]:
         """
         Run the full pipeline, raising if required analysis is incomplete.
 
         Returns list[EnrichedFinding] sorted CRITICAL → LOW.
-        LLM phase is skipped when api_key is None.
+        LLM phase is skipped unless a provider or api_key is supplied.
         """
         result = self.scan(file_path, api_key=api_key, model=model)
         if result.status != "complete":
@@ -136,9 +140,12 @@ class Analyzer:
         self,
         file_path: str,
         api_key: Optional[str] = None,
-        model: str = "claude-haiku-4-5",
+        model: Optional[str] = None,
     ) -> ScanEnvelope:
         """Run the pipeline and return findings with per-analysis status."""
+        if self._provider is not None and (api_key is not None or model is not None):
+            raise ValueError("An injected provider cannot be combined with api_key or model")
+
         # Phase 1 — extraction (two extractors, results merged)
         def extract(extractor: ASTExtractor | ToolDescriptionAnalyzer) -> ScanResult:
             try:
@@ -193,13 +200,26 @@ class Analyzer:
         enriched: List[EnrichedFinding] = self._router.route(merged)
 
         # Phase 3 — LLM reasoning (optional)
-        if api_key and _aggregate_status(analyses, has_findings=bool(enriched)) != "failed":
-            from mcp_auditor.reasoner.claude_provider import ClaudeProvider
+        llm_requested = self._provider is not None or bool(api_key)
+        if llm_requested and _aggregate_status(analyses, has_findings=bool(enriched)) != "failed":
+            provider = self._provider
+            if provider is None:
+                from mcp_auditor.reasoner.claude_provider import ClaudeProvider
 
-            provider = ClaudeProvider(api_key=api_key, model=model)
-            enriched = provider.analyze_batch(enriched)
+                provider = ClaudeProvider(
+                    api_key=api_key, model=model if model is not None else "claude-haiku-4-5"
+                )
+            eligible = [f for f in enriched if f.effective_routing in LLMProvider._NEEDS_LLM]
+            analyzed = provider.analyze_batch(eligible)
+            if len(analyzed) != len(eligible):
+                raise ValueError("LLM provider must return one finding per eligible finding")
+            analyzed_iter = iter(analyzed)
+            enriched = [
+                next(analyzed_iter) if f.effective_routing in LLMProvider._NEEDS_LLM else f
+                for f in enriched
+            ]
             analyses.append(AnalysisResult(id="llm", status="complete", required=True))
-        elif api_key:
+        elif llm_requested:
             analyses.append(
                 AnalysisResult(
                     id="llm",
