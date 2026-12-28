@@ -1,38 +1,76 @@
-"""
-MetricsReporter — precision/recall validation dashboard.
-
-Input:
-  - scan_results: dict of mcp_name → list[EnrichedFinding] (tool output)
-  - expected: dict of mcp_name → list[dict] (ground truth from EXPECTED.yaml)
-
-Output: HTML validation report showing:
-  - Per-file pass/fail/miss
-  - Overall recall, precision, and false-positive rate
-  - Per-rule precision/recall breakdown
-  - False positive breakdown
-  - Gap analysis narrative
-
-Iterates over the UNION of expected.keys() and scan_results.keys(), not just
-expected.keys() — a file scanned with no EXPECTED.yaml entry (or an empty
-"[]" entry, i.e. a benign fixture) must still be checked for unexpected
-findings, or false positives on clean files are invisible to this report
-(P2-6 — this was the root cause of the unquantified "zero false positives"
-claim: scan_all used to strip empty-list entries before calling here).
-"""
+"""Render provisional evaluation metrics against per-file expectations."""
 
 from __future__ import annotations
 
 import html
+import re
 from typing import Any, Dict, List
 
 from mcp_auditor.extractors.threat_vector import EnrichedFinding
+from mcp_auditor.suppression import extract_line_number
 
 _STATUS_COLOR = {
     "PASS": "#16a34a",
     "MISS": "#dc2626",
-    "PARTIAL": "#ca8a04",
     "FP": "#7c3aed",
+    "UNLABELLED": "#64748b",
+    "NOT SCANNED": "#64748b",
 }
+
+
+def _expected_range(file_name: str, expectation: Dict[str, Any]) -> tuple[int, int]:
+    rule = expectation.get("rule")
+    start = expectation.get("line")
+    end = expectation.get("end_line", start)
+    if (
+        not isinstance(rule, str) or not rule.strip()
+        or type(start) is not int or start < 1
+        or type(end) is not int or end < start
+        or not isinstance(expectation.get("severity", "?"), str)
+        or not isinstance(expectation.get("note", ""), str)
+    ):
+        raise ValueError(
+            f"Invalid expectation for {file_name}: rule and a positive line "
+            "are required; end_line must be an integer at least as large as line, "
+            "and optional severity and note must be strings."
+        )
+    return start, end
+
+
+def _finding_line(finding: EnrichedFinding) -> int | None:
+    location = finding.vector.location.strip()
+    if not re.search(r"(?:\bline\s+~?\d+\)?|:\d+)$", location):
+        return None
+    line = extract_line_number(location)
+    return line if line is not None and line > 0 else None
+
+
+def _match_findings(
+    expectations: List[Dict[str, Any]], findings: List[EnrichedFinding],
+    ranges: List[tuple[int, int]],
+) -> dict[int, int]:
+    """Match intervals ending earliest to the earliest available matching line."""
+    matches: dict[int, int] = {}
+    used_findings: set[int] = set()
+    lines = [_finding_line(finding) for finding in findings]
+    for exp_index in sorted(range(len(expectations)), key=lambda i: (ranges[i][1], ranges[i][0], i)):
+        start, end = ranges[exp_index]
+        candidates = [
+            (line, index)
+            for index, (finding, line) in enumerate(zip(findings, lines))
+            if index not in used_findings
+            and finding.vector.rule_id == expectations[exp_index]["rule"]
+            and line is not None and start <= line <= end
+        ]
+        if candidates:
+            _, finding_index = min(candidates)
+            matches[exp_index] = finding_index
+            used_findings.add(finding_index)
+    return matches
+
+
+def _percentage(numerator: int, denominator: int) -> str:
+    return f"{round(100 * numerator / denominator, 1)}%" if denominator else "—"
 
 
 class MetricsReporter:
@@ -42,9 +80,9 @@ class MetricsReporter:
         expected: Dict[str, List[Dict[str, Any]]],
     ) -> str:
         """
-        scan_results: {"cmd-injection": [EnrichedFinding, ...], ...}
-        expected: {"cmd-injection": [{"rule": "MCP-CMI-001", "line": 16, "severity": "HIGH"}, ...],
-                   "clean-body": [], ...}   # "[]" = benign fixture, still checked for FPs
+        Keys identify files and must match exactly. Each expectation needs a
+        rule and a 1-based line; optional end_line makes an inclusive range.
+        An explicit empty list labels a file benign; an absent key is unlabelled.
         """
         all_rows: List[Dict[str, Any]] = []
         tp = fp = fn = 0
@@ -54,40 +92,78 @@ class MetricsReporter:
         def _bump(rule: str, key: str) -> None:
             per_rule.setdefault(rule, {"tp": 0, "fp": 0, "fn": 0})[key] += 1
 
-        mcp_names = sorted(set(expected.keys()) | set(scan_results.keys()))
+        for file_name, entries in expected.items():
+            if not isinstance(entries, list):
+                raise ValueError(f"Invalid expectations for {file_name}: expected a list.")
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Invalid expectation for {file_name}: expected a mapping.")
+                _expected_range(file_name, entry)
+
+        mcp_names = sorted(set(expected) | set(scan_results))
         benign_files = 0
         benign_files_with_fp = 0
+        evaluated_files = 0
 
         for mcp_name in mcp_names:
-            expected_list = expected.get(mcp_name, [])
-            findings = scan_results.get(mcp_name, [])
-            found_rules = [f.vector.rule_id for f in findings]
+            if mcp_name not in scan_results:
+                all_rows.append({
+                    "mcp": mcp_name, "expected_rule": "—", "expected_severity": "—",
+                    "status": "NOT SCANNED", "note": "Excluded from metrics.",
+                })
+                continue
+            if mcp_name not in expected:
+                findings = scan_results[mcp_name]
+                if not findings:
+                    all_rows.append({
+                        "mcp": mcp_name, "expected_rule": "—", "expected_severity": "—",
+                        "status": "UNLABELLED", "note": "No findings; excluded from metrics.",
+                    })
+                for finding in findings:
+                    all_rows.append({
+                        "mcp": mcp_name, "expected_rule": finding.vector.rule_id,
+                        "expected_severity": finding.vector.severity.value,
+                        "status": "UNLABELLED",
+                        "note": f"{finding.vector.location} — excluded from metrics.",
+                    })
+                continue
 
-            for exp in expected_list:
+            evaluated_files += 1
+            expected_list = expected[mcp_name]
+            findings = scan_results[mcp_name]
+            ranges = [_expected_range(mcp_name, exp) for exp in expected_list]
+            matches = _match_findings(expected_list, findings, ranges)
+
+            for index, exp in enumerate(expected_list):
                 rule = exp["rule"]
-                matched = rule in found_rules
-                if matched:
+                start, end = ranges[index]
+                expected_location = str(start) if start == end else f"{start}-{end}"
+                if index in matches:
                     tp += 1
                     _bump(rule, "tp")
                     status = "PASS"
+                    location_note = (
+                        f"Expected line {expected_location}; matched "
+                        f"{findings[matches[index]].vector.location}."
+                    )
                 else:
                     fn += 1
                     _bump(rule, "fn")
                     status = "MISS"
+                    location_note = f"Expected line {expected_location}; no matching finding."
 
                 all_rows.append({
                     "mcp": mcp_name,
                     "expected_rule": rule,
                     "expected_severity": exp.get("severity", "?"),
                     "status": status,
-                    "note": exp.get("note", ""),
+                    "note": f"{location_note} {exp.get('note', '')}".strip(),
                 })
 
-            # False positives: rules fired that were NOT in expected
-            expected_rules = {e["rule"] for e in expected_list}
             file_fp_count = 0
-            for f in findings:
-                if f.vector.rule_id not in expected_rules:
+            matched_findings = set(matches.values())
+            for index, f in enumerate(findings):
+                if index not in matched_findings:
                     fp += 1
                     file_fp_count += 1
                     _bump(f.vector.rule_id, "fp")
@@ -96,7 +172,7 @@ class MetricsReporter:
                         "expected_rule": f"(unexpected) {f.vector.rule_id}",
                         "expected_severity": f.vector.severity.value,
                         "status": "FP",
-                        "note": "Not in EXPECTED — may be false positive",
+                        "note": f"{f.vector.location} — unmatched; requires manual triage.",
                     })
 
             if not expected_list:
@@ -106,9 +182,9 @@ class MetricsReporter:
                     benign_files_with_fp += 1
 
         total_expected = tp + fn
-        recall = round(100 * tp / total_expected, 1) if total_expected else 0
-        precision = round(100 * tp / (tp + fp), 1) if (tp + fp) else 0
-        fp_rate = round(100 * benign_files_with_fp / benign_files, 1) if benign_files else 0
+        recall = _percentage(tp, total_expected)
+        precision = _percentage(tp, tp + fp)
+        fp_rate = _percentage(benign_files_with_fp, benign_files)
 
         per_rule_html = self._render_per_rule(per_rule)
 
@@ -136,13 +212,16 @@ class MetricsReporter:
             gaps_html += "</ul>"
 
         if fps:
-            gaps_html += "<h3 style='color:#7c3aed;margin:1rem 0 0.5rem;'>⚠️ False Positives</h3><ul>"
+            gaps_html += "<h3 style='color:#7c3aed;margin:1rem 0 0.5rem;'>⚠️ Unexpected findings — review required</h3><ul>"
             for f in fps:
                 gaps_html += f"<li><code>{html.escape(f['expected_rule'])}</code> in <code>{html.escape(f['mcp'])}</code> — {html.escape(f['note'])}</li>"
             gaps_html += "</ul>"
 
         if not gaps_html:
-            gaps_html = "<p style='color:#16a34a;'>✅ No gaps or false positives detected.</p>"
+            gaps_html = (
+                "<p>No unmatched entries in evaluated files.</p>"
+                if evaluated_files else "<p>No labelled files were evaluated.</p>"
+            )
 
         return _METRICS_TEMPLATE.format(
             tp=tp,
@@ -172,10 +251,8 @@ class MetricsReporter:
             counts = per_rule[rule_id]
             rtp, rfp, rfn = counts["tp"], counts["fp"], counts["fn"]
             r_total_expected = rtp + rfn
-            r_recall = round(100 * rtp / r_total_expected, 1) if r_total_expected else None
-            r_precision = round(100 * rtp / (rtp + rfp), 1) if (rtp + rfp) else None
-            recall_str = f"{r_recall}%" if r_recall is not None else "—"
-            precision_str = f"{r_precision}%" if r_precision is not None else "—"
+            recall_str = _percentage(rtp, r_total_expected)
+            precision_str = _percentage(rtp, rtp + rfp)
             rows += f"""
 <tr>
   <td><code>{html.escape(rule_id)}</code></td>
@@ -190,7 +267,7 @@ class MetricsReporter:
   <tr>
     <th>Rule</th>
     <th>TP</th>
-    <th>FP</th>
+    <th>Unexpected</th>
     <th>FN</th>
     <th>Precision</th>
     <th>Recall</th>
@@ -245,19 +322,19 @@ _METRICS_TEMPLATE = """<!DOCTYPE html>
 <body>
 <div class="container">
   <h1>📐 Validation Metrics Report</h1>
-  <p class="subtitle">Ground truth comparison — how well does the auditor perform?</p>
+  <p class="subtitle">Provisional comparison with expectations. Unmatched findings require manual triage; labels and locations require independent review. FP rate is the fraction of explicitly benign files with an unmatched finding, not a population-wide false-positive rate.</p>
 
   <div class="metrics">
     <div class="metric recall">
-      <div class="metric-num">{recall}%</div>
+      <div class="metric-num">{recall}</div>
       <div class="metric-label">Recall</div>
     </div>
     <div class="metric precision">
-      <div class="metric-num">{precision}%</div>
+      <div class="metric-num">{precision}</div>
       <div class="metric-label">Precision</div>
     </div>
     <div class="metric fprate">
-      <div class="metric-num">{fp_rate}%</div>
+      <div class="metric-num">{fp_rate}</div>
       <div class="metric-label">FP rate</div>
       <div class="metric-sub">{benign_files_with_fp}/{benign_files} benign files flagged</div>
     </div>
@@ -267,7 +344,7 @@ _METRICS_TEMPLATE = """<!DOCTYPE html>
     </div>
     <div class="metric fp">
       <div class="metric-num">{fp}</div>
-      <div class="metric-label">False Positives</div>
+      <div class="metric-label">Unexpected Findings</div>
     </div>
     <div class="metric fn">
       <div class="metric-num">{fn}</div>
@@ -280,9 +357,9 @@ _METRICS_TEMPLATE = """<!DOCTYPE html>
 
   <h2>Per-Finding Breakdown</h2>
   <div class="legend">
-    <span class="legend-item"><span class="dot" style="background:#16a34a;"></span>PASS — correctly detected</span>
-    <span class="legend-item"><span class="dot" style="background:#dc2626;"></span>MISS — not detected (false negative)</span>
-    <span class="legend-item"><span class="dot" style="background:#7c3aed;"></span>FP — detected but not expected (false positive)</span>
+    <span class="legend-item"><span class="dot" style="background:#16a34a;"></span>PASS — matched an expectation</span>
+    <span class="legend-item"><span class="dot" style="background:#dc2626;"></span>MISS — unmatched expectation (candidate false negative)</span>
+    <span class="legend-item"><span class="dot" style="background:#7c3aed;"></span>FP — unmatched finding; review before classifying as false positive</span>
   </div>
   <table>
     <tr>

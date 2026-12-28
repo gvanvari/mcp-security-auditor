@@ -317,13 +317,28 @@ The [historical metrics report](eval/results/corpus/metrics-report.html) and
 any precision or recall figures it contains are **provisional**, not validated
 finding-level accuracy estimates.
 
-The current evaluator matches rule IDs within each file, not findings to
-expectations one-to-one or by line. One detected rule can satisfy multiple
-expectations, and extra findings of the same expected rule are not counted as
-unexpected. Files without expectations are also treated like benign fixtures.
-Unexpected findings require manual triage; they are not automatically false
-positives. Results need reviewed ground truth and one-to-one matching before
-supporting finding-level accuracy claims.
+The evaluator matches findings one-to-one within the same file and rule ID.
+Each expectation requires a 1-based `line`; by default it matches exactly that
+line. An optional `end_line` specifies an inclusive range. Overlapping ranges
+are processed by earliest end, then start and expectation order; each takes
+the earliest available matching finding line, breaking ties by finding order.
+Unrecognized finding locations do not match. File keys must match exactly.
+
+An explicit empty expectation list labels a scanned file benign; scanned files
+without an entry are unlabelled, and expected files absent from the scan are
+not scanned. Both are shown but excluded from metrics. Unmatched findings in
+labelled files are counted as unexpected, including extras of an expected rule,
+and require manual triage before being called false positives. Precision is
+matches divided by matches plus unexpected findings; recall is matches divided
+by expectations. The reported “FP rate” is the fraction of explicitly benign
+scanned files with an unexpected finding, not a population-wide false-positive
+rate. A zero denominator is shown as `—` (undefined).
+
+The existing corpus line labels are approximate and have not been independently
+reviewed. Exact matching may therefore produce apparent misses and unexpected
+findings. Review labels and explicitly specify ranges where justified before
+using regenerated metrics as finding-level accuracy evidence; do not infer
+that a scan is safe or a finding exploitable from these scores.
 
 ---
 
