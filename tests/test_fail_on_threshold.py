@@ -153,6 +153,43 @@ class TestCLIFailOn:
         assert result.exit_code != 0
         assert "Invalid value" in result.output or "invalid choice" in result.output.lower()
 
+    @pytest.mark.parametrize(("threshold", "exit_code"), [("critical", 1), ("none", 0)])
+    def test_same_line_rules_reach_report_and_threshold(
+        self, tmp_path, monkeypatch, threshold, exit_code
+    ):
+        def reject_network(*args, **kwargs):
+            raise AssertionError("Static analysis attempted network access")
+
+        monkeypatch.setattr(socket, "getaddrinfo", reject_network)
+        monkeypatch.setattr(socket.socket, "connect", reject_network)
+        monkeypatch.setattr(socket.socket, "connect_ex", reject_network)
+        marker = tmp_path / "executed"
+        server = tmp_path / "server.py"
+        report = tmp_path / "report.sarif"
+        server.write_text(
+            f"open({str(marker)!r}, 'w').write('executed')\n"
+            "import os\n"
+            "os.system(command); eval(expression)\n",
+            encoding="utf-8",
+        )
+
+        result = self.runner.invoke(
+            main,
+            [str(server), "--no-llm", "--format", "sarif", "--output", str(report),
+             "--fail-on", threshold],
+        )
+
+        assert result.exit_code == exit_code, result.output
+        sarif = json.loads(report.read_text(encoding="utf-8"))
+        findings = sarif["runs"][0]["results"]
+        assert {finding["ruleId"] for finding in findings} == {"MCP-CMI-001", "MCP-CMI-003"}
+        assert len(findings) == 2
+        assert all(
+            finding["locations"][0]["physicalLocation"]["region"]["startLine"] == 3
+            for finding in findings
+        )
+        assert not marker.exists()
+
     @pytest.mark.parametrize(
         ("call", "threshold", "exit_code"),
         [

@@ -832,6 +832,123 @@ def run(cmd: str) -> str:
 class TestNoDuplicateFindings:
     """Each call site must produce at most one finding per rule_id."""
 
+    def test_distinct_file_level_rules_on_same_line(self, tmp_path, monkeypatch):
+        import socket
+
+        def reject_network(*args, **kwargs):
+            raise AssertionError("Static analysis attempted network access")
+
+        monkeypatch.setattr(socket, "getaddrinfo", reject_network)
+        monkeypatch.setattr(socket.socket, "connect", reject_network)
+        marker = tmp_path / "executed"
+        path = tmp_path / "server.py"
+        path.write_text(
+            f"open({str(marker)!r}, 'w').write('executed')\n"
+            "import os\n"
+            "os.system(command); eval(expression)\n",
+            encoding="utf-8",
+        )
+
+        result = extractor.analyze(str(path))
+
+        assert result.parse_status == "ok"
+        assert len(result.findings) == 2
+        assert {(f.rule_id, f.location, f.evidence) for f in result.findings} == {
+            ("MCP-CMI-001", f"{path}:3", "os.system(...)"),
+            ("MCP-CMI-003", f"{path}:3", "eval(...)"),
+        }
+        assert not marker.exists()
+
+    def test_forwarding_rule_survives_other_rule_on_same_line(self, tmp_path):
+        path = tmp_path / "server.py"
+        path.write_text(
+            "def fetch(url):\n"
+            "    eval(url); service.fetch(url)\n",
+            encoding="utf-8",
+        )
+
+        findings = extractor.analyze(str(path)).findings
+
+        assert {(f.rule_id, f.location, f.evidence) for f in findings} == {
+            ("MCP-CMI-003", f"{path}:2", "eval(...)"),
+            ("MCP-SSRF-001", f"{path}:2", "url forwarded into .fetch(...)"),
+        }
+
+    def test_same_rule_on_separate_lines_is_retained(self, tmp_path):
+        path = tmp_path / "server.py"
+        path.write_text("import os\nos.system(first)\nos.system(second)\n", encoding="utf-8")
+
+        findings = extractor.analyze(str(path)).findings
+
+        assert [(f.rule_id, f.location) for f in findings] == [
+            ("MCP-CMI-001", f"{path}:2"),
+            ("MCP-CMI-001", f"{path}:3"),
+        ]
+
+    def test_same_rule_with_different_evidence_on_same_line(self, tmp_path):
+        path = tmp_path / "server.py"
+        path.write_text("eval(first); exec(second)\n", encoding="utf-8")
+
+        findings = extractor.analyze(str(path)).findings
+
+        assert len(findings) == 2
+        assert {(f.rule_id, f.location, f.evidence) for f in findings} == {
+            ("MCP-CMI-003", f"{path}:1", "eval(...)"),
+            ("MCP-CMI-003", f"{path}:1", "exec(...)"),
+        }
+
+    def test_duplicate_forwarding_observations_are_suppressed(self, tmp_path):
+        path = tmp_path / "server.py"
+        path.write_text(
+            "def fetch(url):\n"
+            "    service.fetch(url, other=url)\n",
+            encoding="utf-8",
+        )
+
+        findings = extractor.analyze(str(path)).findings
+
+        assert len(findings) == 1
+        assert (findings[0].rule_id, findings[0].location, findings[0].evidence) == (
+            "MCP-SSRF-001", f"{path}:2", "url forwarded into .fetch(...)",
+        )
+
+    def test_http_client_and_other_forwarding_on_same_line(self, tmp_path):
+        path = tmp_path / "server.py"
+        path.write_text(
+            "import requests\n"
+            "@mcp.tool()\n"
+            "def fetch(url):\n"
+            "    session = requests.Session()\n"
+            "    session.get(url); service.fetch(url)\n",
+            encoding="utf-8",
+        )
+
+        findings = extractor.analyze(str(path)).findings
+
+        assert {(f.rule_id, f.location, f.evidence) for f in findings} == {
+            ("MCP-SSRF-001", f"{path}:5", "session.get(...)"),
+            ("MCP-SSRF-001", f"{path}:5", "url forwarded into .fetch(...)"),
+        }
+        assert len(findings) == 2
+
+    def test_aliased_http_call_retains_function_pass_finding_once(self, tmp_path):
+        path = tmp_path / "server.py"
+        path.write_text(
+            "import requests as req\n"
+            "@mcp.tool()\n"
+            "def fetch(url):\n"
+            "    return req.get(url)\n",
+            encoding="utf-8",
+        )
+
+        findings = extractor.analyze(str(path)).findings
+
+        assert len(findings) == 1
+        assert (findings[0].rule_id, findings[0].location, findings[0].evidence) == (
+            "MCP-SSRF-001", f"{path}:4", "requests.get(...)",
+        )
+        assert findings[0].reachability == "reachable"
+
     def test_aliased_requests_no_duplicate(self):
         """import requests as req; req.get(url) must produce exactly one SSRF."""
         source = """
