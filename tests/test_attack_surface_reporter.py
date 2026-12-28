@@ -4,7 +4,7 @@ Tests for P2-7 — Attack-surface map (code-KB bridge).
 Validates that AttackSurfaceReporter:
   - Lists every @mcp.tool() entry point, including tools with no findings.
   - Attributes findings to the entry point whose line range contains them.
-  - Marks a sink-reaching tool as high-risk and a benign tool as trusted.
+  - Summarizes findings without treating their absence as trust.
   - Snapshot-tests the rendered Markdown for a two-tool fixture package.
 """
 
@@ -89,6 +89,48 @@ class TestEntryPointExtractor:
 # ---------------------------------------------------------------------------
 
 class TestAttackSurfaceMap:
+    def test_no_finding_does_not_imply_trust(self, tmp_path):
+        root = tmp_path
+        (root / "safe.py").write_text(_BENIGN_SOURCE, encoding="utf-8")
+        report = AttackSurfaceReporter().generate(_scan(root), root)
+        line = next(line for line in report.splitlines() if "`add`" in line)
+
+        assert "No findings detected" in line
+        assert "trusted" not in line.lower()
+
+    def test_suppressed_only_findings_are_not_called_trusted_or_absent(self, tmp_path):
+        root = tmp_path
+        (root / "risky.py").write_text(_SINK_SOURCE, encoding="utf-8")
+        results = _scan(root)
+        assert any(f.vector.rule_id == "MCP-CMI-002" for f in results["risky.py"])
+        results["risky.py"] = [
+            f.model_copy(update={"suppressed": True, "suppression_reason": "inline-ignore"})
+            for f in results["risky.py"]
+        ]
+        report = AttackSurfaceReporter().generate(results, root)
+        line = next(line for line in report.splitlines() if "`run`" in line)
+
+        assert "`MCP-CMI-002` (suppressed)" in line
+        assert "Suppressed findings only" in line
+        assert "trusted" not in line.lower()
+        assert "No findings detected" not in line
+
+    def test_findings_outside_tool_ranges_remain_visible(self, tmp_path):
+        source = _SINK_SOURCE + "\nsubprocess.run('echo ok', shell=True)\n"
+        (tmp_path / "risky.py").write_text(source, encoding="utf-8")
+        results = _scan(tmp_path)
+        outside_line = len(source.splitlines())
+        finding = next(
+            f for f in results["risky.py"]
+            if f.vector.rule_id == "MCP-CMI-002"
+            and f.vector.location.endswith(f":{outside_line}")
+        )
+
+        report = AttackSurfaceReporter().generate(results, tmp_path)
+
+        assert "Findings outside tool line ranges" in report
+        assert f"`MCP-CMI-002` at `{finding.vector.location}`" in report
+
     def test_both_tools_appear_as_entry_points(self):
         root = _make_package({
             "safe.py": _BENIGN_SOURCE,
@@ -109,7 +151,7 @@ class TestAttackSurfaceMap:
         lines = {l for l in report.splitlines() if "`run`" in l}
         assert any("High-risk" in l for l in lines)
 
-    def test_benign_tool_is_marked_trusted(self):
+    def test_benign_tool_has_no_attributed_findings(self):
         root = _make_package({
             "safe.py": _BENIGN_SOURCE,
             "risky.py": _SINK_SOURCE,
@@ -117,7 +159,7 @@ class TestAttackSurfaceMap:
         results = _scan(root)
         report = AttackSurfaceReporter().generate(results, root)
         lines = {l for l in report.splitlines() if "`add`" in l}
-        assert any("Trusted" in l for l in lines)
+        assert any("No findings detected" in l for l in lines)
 
     def test_reachable_sink_rule_id_listed_for_risky_tool(self):
         root = _make_package({"risky.py": _SINK_SOURCE})
@@ -143,21 +185,21 @@ class TestAttackSurfaceMap:
         assert report == (
             "# Attack Surface Map\n"
             "\n"
-            "Every `@mcp.tool()` entry point in this package, the sinks it "
-            "reaches (P1-1 reachability graph), and a trust level derived "
-            "from the most dangerous confirmed flow.\n"
+            "Detected tool entry points and findings attributed by source-line "
+            "range. Categories summarize unsuppressed findings and heuristic "
+            "reachability; they do not establish trust or absence of risk.\n"
             "\n"
             "## `risky.py`\n"
             "\n"
-            "| Tool | Parameters | Reachable Sinks | Trust Level |\n"
+            "| Tool | Parameters | Attributed Findings | Summary |\n"
             "|------|------------|------------------|-------------|\n"
             "| `run` | cmd | `MCP-CMI-002` | 🔴 High-risk |\n"
             "\n"
             "## `safe.py`\n"
             "\n"
-            "| Tool | Parameters | Reachable Sinks | Trust Level |\n"
+            "| Tool | Parameters | Attributed Findings | Summary |\n"
             "|------|------------|------------------|-------------|\n"
-            "| `add` | a, b | — | 🟢 Trusted |\n"
+            "| `add` | a, b | — | No findings detected |\n"
             "\n"
             "---\n"
             "\n"

@@ -1,16 +1,15 @@
 """
 LLMProvider — abstract base class for Phase 2 reasoning.
 
-Every LLM backend (Claude, Llama, GPT, etc.) implements this interface.
-The rest of the pipeline never imports a concrete provider directly —
-only this abstract class. That's the Provider pattern: swap the model
-without touching any other code.
+LLM backends implement this interface. The analyzer currently constructs
+the Claude provider directly when enrichment is enabled.
 
 Routing contract (enforced here, not in concrete providers):
   SELF_CONTAINED  → KB has everything. Skip LLM. Return finding unchanged.
   NEEDS_CONTEXT   → KB has the rule, LLM assesses exploitability in context.
   NEEDS_ANALYSIS  → No clear KB match, LLM reasons from first principles.
-  NEEDS_CHAIN     → Multiple interacting findings, LLM reasons about the chain.
+  NEEDS_CHAIN     → Eligible for enrichment; the default batch handles one
+                    finding at a time rather than combining a chain.
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ class LLMProvider(ABC):
     """
     Abstract LLM provider for Phase 2 reasoning.
 
-    Subclasses must implement `analyze()`. The `analyze_batch()` default
+    Subclasses must implement `_call_llm()`. The `analyze_batch()` default
     calls `analyze()` in a loop — override it in subclasses that support
     true batching (e.g. parallel API calls, single multi-finding prompt).
     """

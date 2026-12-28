@@ -87,6 +87,14 @@ def _normalise_command(cmd: str, real_file: str) -> List[str]:
 readme_text = README.read_text(encoding="utf-8")
 mcp_commands = _extract_mcp_auditor_commands(readme_text)
 
+
+def test_readme_qualifies_corpus_matching():
+    section = readme_text.split("## Precision & recall", 1)[1].split("\n## ", 1)[0].lower()
+    assert "provisional" in section
+    assert "one-to-one" in section
+    assert "file" in section and "rule" in section
+
+
 # Sanity-check: we must find at least one command
 assert mcp_commands, "No mcp-auditor commands found in README — extraction regex broken"
 

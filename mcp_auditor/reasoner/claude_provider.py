@@ -1,7 +1,7 @@
 """
 ClaudeProvider — Anthropic Claude implementation of LLMProvider.
 
-Builds a structured, injection-safe prompt from an EnrichedFinding and
+Builds a structured, XML-delimited prompt from an EnrichedFinding and
 calls the Claude API. Only called for NEEDS_CONTEXT / NEEDS_ANALYSIS /
 NEEDS_CHAIN findings — the base class routing gate handles SELF_CONTAINED.
 
@@ -11,7 +11,8 @@ Prompt safety model:
   - XML delimiters separate every field — attacker-controlled content
     (evidence, description) is always inside a named tag so the LLM
     has clear structural context for what is data vs. what is instruction.
-  - Raw source code is never sent — only extracted fields from ThreatVector.
+  - Extracted fields can contain source snippets and are sent to the provider.
+  - Escaping and delimiters do not guarantee prompt-injection resistance.
 """
 
 from __future__ import annotations
