@@ -79,6 +79,11 @@ into multi-vector chain analyses.
 
 Python callers can inject another provider; see the
 [provider interface](integrations.md#reasoning-providers).
+When requested enrichment has an expected operational failure, the scan
+retains available findings and reports incomplete status; completed sequential
+enrichments are retained. Scan diagnostics omit raw provider error text,
+which may contain sensitive data.
+Without `--llm`, enrichment is skipped and does not make the scan incomplete.
 
 ## Failure threshold and exit codes
 
@@ -100,7 +105,7 @@ Both CLI commands return:
 | `0` | A complete scan below the finding threshold. A complete `--write-baseline` also exits `0` without applying the finding gate. |
 | `1` | A complete scan with a finding at or above the threshold. Other operational failures may also exit nonzero. |
 | `2` | Command-line usage error from Click. |
-| `3` | Required native source analysis is incomplete, taking precedence over the finding gate, even with `--fail-on none`. |
+| `3` | Required source analysis or requested LLM enrichment is incomplete, taking precedence over the finding gate, even with `--fail-on none`. |
 
 An incomplete scan cannot be written as a baseline. Single-file reports
 retain available findings and mark incomplete analysis. SARIF includes

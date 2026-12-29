@@ -22,9 +22,11 @@ The versioned result has `schema_version` `"1.0"`, `file_path`, `status`,
 analyses are required; each has an ID, status, `required` flag, and messages.
 Statuses are `complete`, `partial`, `failed`, `skipped`, and `unsupported`.
 An optional, unrequested LLM phase is `skipped` and does not make a completed
-native scan incomplete. A requested LLM failure currently propagates as an
-exception rather than returning a partial enrichment result, including when
-source analysis was incomplete.
+native scan incomplete. When requested enrichment has an expected operational
+failure, native findings and any completed sequential enrichments remain
+available. Its analysis status is `partial` if some enrichment completed,
+otherwise `failed`; the overall scan remains incomplete. Diagnostics identify
+the failure category without including the provider's error text.
 
 `Analyzer.analyze()` retains its list return for complete scans. For an
 incomplete scan it raises `IncompleteScanError`, whose `result` attribute
@@ -51,6 +53,18 @@ arguments to `scan()` or `analyze()`; such combinations raise `ValueError`.
 Without an injected provider or API key, reasoning remains disabled. Batch
 implementations must return one finding per input in the same order. Provider
 injection is a Python API feature, not a CLI provider-selection option.
+
+Providers should raise `LLMProviderError` for expected operational failures,
+`LLMConfigurationError` for credential or configuration failures, or
+`TimeoutError` for timeouts. The default sequential batch preserves completed
+results when one of these failures occurs. Custom batch overrides can raise
+`LLMBatchError` with their completed prefix and the failure to preserve partial
+enrichment, or raise an expected failure directly if no partial results are
+available. Other exceptions and invalid batch sizes still propagate. Passing an
+empty `api_key` requests the default provider rather than disabling reasoning;
+if no environment key is available, the scan reports an incomplete result.
+Direct callers of the default `analyze_batch()` receive `LLMBatchError` on
+these expected failures instead of the original exception.
 
 Providers receive complete eligible finding objects, including evidence,
 descriptions, locations, and rule metadata, but not the complete source file

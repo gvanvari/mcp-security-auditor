@@ -90,6 +90,28 @@ def _run_script(cwd: Path, env_overrides: dict) -> tuple[int, dict, str]:
 
 
 class TestRunScanScript:
+    def test_missing_llm_key_retains_findings_and_incomplete_status(self, tmp_path):
+        server = tmp_path / "server.py"
+        server.write_text(_VULNERABLE_SOURCE, encoding="utf-8")
+
+        rc, outputs, log = _run_script(
+            tmp_path,
+            {
+                "INPUT_PATH": str(server),
+                "INPUT_FORMAT": "none",
+                "INPUT_FAIL_ON": "none",
+                "INPUT_LLM": "true",
+                "ANTHROPIC_API_KEY": "",
+            },
+        )
+
+        assert rc == 3, log
+        assert outputs["scan-status"] == "partial"
+        sarif = json.loads(Path(outputs["sarif-path"]).read_text(encoding="utf-8"))
+        assert sarif["runs"][0]["results"]
+        assert sarif["runs"][0]["invocations"][0]["executionSuccessful"] is False
+        assert "credentials" in log.lower()
+
     def test_incomplete_scan_fails_even_when_finding_gate_is_disabled(self, tmp_path):
         server = tmp_path / "server.py"
         server.write_text("def broken(:\n", encoding="utf-8")

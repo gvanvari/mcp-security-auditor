@@ -23,7 +23,11 @@ from xml.sax.saxutils import escape
 import anthropic
 
 from mcp_auditor.extractors.threat_vector import EnrichedFinding
-from mcp_auditor.reasoner.llm_provider import LLMProvider
+from mcp_auditor.reasoner.llm_provider import (
+    LLMConfigurationError,
+    LLMProvider,
+    LLMProviderError,
+)
 
 # Default model — Haiku for cost efficiency (~$0.02/scan)
 _DEFAULT_MODEL = "claude-haiku-4-5"
@@ -130,7 +134,7 @@ class ClaudeProvider(LLMProvider):
         self._max_tokens = max_tokens
         resolved_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
         if not resolved_key:
-            raise RuntimeError(
+            raise LLMConfigurationError(
                 "No Anthropic API key provided. Pass api_key= explicitly or "
                 "set the ANTHROPIC_API_KEY environment variable."
             )
@@ -139,12 +143,19 @@ class ClaudeProvider(LLMProvider):
     def _call_llm(self, finding: EnrichedFinding) -> str:
         """Build prompt, call Claude, return the analysis text."""
         prompt = _build_prompt(finding)
-        message = self._client.messages.create(
-            model=self._model,
-            max_tokens=self._max_tokens,
-            system=_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": prompt}],
-        )
+        try:
+            message = self._client.messages.create(
+                model=self._model,
+                max_tokens=self._max_tokens,
+                system=_SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": prompt}],
+            )
+        except anthropic.APITimeoutError:
+            raise TimeoutError("LLM request timed out") from None
+        except anthropic.AuthenticationError:
+            raise LLMConfigurationError("LLM authentication failed") from None
+        except anthropic.APIError:
+            raise LLMProviderError("LLM request failed") from None
 
         # Anthropic may return non-text blocks first; pick the first text block.
         for block in message.content:
@@ -154,4 +165,4 @@ class ClaudeProvider(LLMProvider):
             if getattr(block, "text", None):
                 return block.text.strip()
 
-        raise RuntimeError("Claude response did not include a text content block")
+        raise LLMProviderError("Claude response did not include a text content block")

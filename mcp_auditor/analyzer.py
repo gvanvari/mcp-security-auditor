@@ -19,13 +19,17 @@ from typing import List, Literal, Optional
 import click
 from pydantic import BaseModel, Field
 from rich.console import Console
-from rich.panel import Panel
 
 from mcp_auditor.kb.router import KBRouter
 from mcp_auditor.extractors.ast_extractor import ASTExtractor
 from mcp_auditor.extractors.threat_vector import EnrichedFinding, ScanResult, ThreatVector
 from mcp_auditor.extractors.tool_description_analyzer import ToolDescriptionAnalyzer
-from mcp_auditor.reasoner.llm_provider import LLMProvider
+from mcp_auditor.reasoner.llm_provider import (
+    LLMBatchError,
+    LLMConfigurationError,
+    LLMProvider,
+    LLMProviderError,
+)
 from mcp_auditor.reporters.markdown_reporter import MarkdownReporter
 from mcp_auditor.reporters.sarif_reporter import SARIFReporter
 from mcp_auditor.reporters.html_reporter import HTMLReporter
@@ -200,25 +204,54 @@ class Analyzer:
         enriched: List[EnrichedFinding] = self._router.route(merged)
 
         # Phase 3 — LLM reasoning (optional)
-        llm_requested = self._provider is not None or bool(api_key)
+        llm_requested = self._provider is not None or api_key is not None
         if llm_requested and _aggregate_status(analyses, has_findings=bool(enriched)) != "failed":
-            provider = self._provider
-            if provider is None:
-                from mcp_auditor.reasoner.claude_provider import ClaudeProvider
-
-                provider = ClaudeProvider(
-                    api_key=api_key, model=model if model is not None else "claude-haiku-4-5"
-                )
             eligible = [f for f in enriched if f.effective_routing in LLMProvider._NEEDS_LLM]
-            analyzed = provider.analyze_batch(eligible)
-            if len(analyzed) != len(eligible):
-                raise ValueError("LLM provider must return one finding per eligible finding")
+            try:
+                provider = self._provider
+                if provider is None:
+                    from mcp_auditor.reasoner.claude_provider import ClaudeProvider
+
+                    provider = ClaudeProvider(
+                        api_key=api_key, model=model if model is not None else "claude-haiku-4-5"
+                    )
+                analyzed = provider.analyze_batch(eligible)
+            except (LLMProviderError, TimeoutError) as exc:
+                completed = exc.completed if isinstance(exc, LLMBatchError) else []
+                if len(completed) > len(eligible):
+                    raise ValueError("LLM provider returned too many partial findings") from None
+                if isinstance(exc, LLMBatchError):
+                    failure_kind = exc.failure_kind
+                elif isinstance(exc, TimeoutError):
+                    failure_kind = "timeout"
+                elif isinstance(exc, LLMConfigurationError):
+                    failure_kind = "configuration"
+                else:
+                    failure_kind = "provider"
+                if failure_kind == "timeout":
+                    message = "LLM enrichment timed out."
+                elif failure_kind == "configuration":
+                    message = "LLM authentication or configuration failed; check API credentials."
+                else:
+                    message = "LLM provider failed to complete enrichment."
+                analyses.append(
+                    AnalysisResult(
+                        id="llm",
+                        status="partial" if completed else "failed",
+                        required=True,
+                        messages=[message],
+                    )
+                )
+                analyzed = completed
+            else:
+                if len(analyzed) != len(eligible):
+                    raise ValueError("LLM provider must return one finding per eligible finding")
+                analyses.append(AnalysisResult(id="llm", status="complete", required=True))
             analyzed_iter = iter(analyzed)
             enriched = [
-                next(analyzed_iter) if f.effective_routing in LLMProvider._NEEDS_LLM else f
+                next(analyzed_iter, f) if f.effective_routing in LLMProvider._NEEDS_LLM else f
                 for f in enriched
             ]
-            analyses.append(AnalysisResult(id="llm", status="complete", required=True))
         elif llm_requested:
             analyses.append(
                 AnalysisResult(
@@ -351,16 +384,7 @@ def main(
 
     api_key: Optional[str] = None
     if llm:
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
-            console.print(
-                Panel(
-                    "[red]ANTHROPIC_API_KEY not set.[/red] "
-                    "Export it or run without --llm.",
-                    title="Error",
-                )
-            )
-            sys.exit(1)
+        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
 
     console.print(f"[bold]Scanning[/bold] {file}...", style="blue")
 
@@ -502,10 +526,7 @@ def scan_all(
     """
     api_key: Optional[str] = None
     if llm:
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
-            console.print("[red]ANTHROPIC_API_KEY not set.[/red]")
-            sys.exit(1)
+        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -533,6 +554,12 @@ def scan_all(
             console.print(
                 "Directory scan incomplete (failed); existing reports were not updated "
                 "and may be stale.",
+                style="yellow",
+            )
+            sys.exit(3)
+        if llm and not api_key:
+            console.print(
+                "LLM authentication or configuration failed; check API credentials.",
                 style="yellow",
             )
             sys.exit(3)

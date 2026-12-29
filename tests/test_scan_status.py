@@ -159,6 +159,78 @@ def test_cli_does_not_report_invalid_source_as_clean(tmp_path):
     assert "No findings detected" not in result.output
 
 
+def test_cli_llm_timeout_preserves_findings_and_incomplete_sarif(tmp_path, monkeypatch):
+    source = tmp_path / "server.py"
+    source.write_text(
+        "import requests\n@mcp.tool()\ndef run(url):\n    requests.get(url)\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "result.sarif"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
+    with patch(
+        "mcp_auditor.reasoner.claude_provider.ClaudeProvider._call_llm",
+        side_effect=TimeoutError("secret-value"),
+    ):
+        result = CliRunner().invoke(
+            main, [str(source), "--llm", "--format", "sarif", "-o", str(output),
+                   "--fail-on", "none"]
+        )
+
+    assert result.exit_code == 3
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["runs"][0]["results"]
+    assert report["runs"][0]["invocations"][0]["executionSuccessful"] is False
+    assert "timed out" in result.output.lower()
+    assert "secret-value" not in result.output + output.read_text(encoding="utf-8")
+
+
+def test_cli_missing_llm_key_preserves_findings_and_reports_incomplete(tmp_path, monkeypatch):
+    source = tmp_path / "server.py"
+    source.write_text("import os\nos.system(command)\n", encoding="utf-8")
+    output = tmp_path / "result.sarif"
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    result = CliRunner().invoke(
+        main, [str(source), "--llm", "--format", "sarif", "-o", str(output),
+               "--fail-on", "none"]
+    )
+
+    assert result.exit_code == 3
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["runs"][0]["results"]
+    assert report["runs"][0]["invocations"][0]["executionSuccessful"] is False
+    assert "credentials" in result.output.lower()
+
+
+def test_directory_missing_llm_key_preserves_partial_report(tmp_path, monkeypatch):
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    (source_dir / "server.py").write_text("import os\nos.system(command)\n", encoding="utf-8")
+    output_dir = tmp_path / "reports"
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    result = CliRunner().invoke(
+        scan_all, [str(source_dir), "--llm", "-o", str(output_dir), "--fail-on", "none"]
+    )
+
+    assert result.exit_code == 3
+    assert "credentials" in result.output.lower()
+    assert "incomplete" in (output_dir / "server-report.html").read_text(encoding="utf-8").lower()
+
+
+def test_empty_directory_with_missing_llm_key_is_not_success(tmp_path, monkeypatch):
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    result = CliRunner().invoke(
+        scan_all, [str(source_dir), "--llm", "-o", str(tmp_path / "reports")]
+    )
+
+    assert result.exit_code == 3
+    assert "credentials" in result.output.lower()
+
+
 def test_cli_reports_incomplete_sarif_and_distinct_exit(tmp_path):
     source = tmp_path / "invalid.py"
     source.write_text("def broken(:\n    pass\n", encoding="utf-8")
