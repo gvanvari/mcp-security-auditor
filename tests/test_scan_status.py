@@ -511,3 +511,48 @@ def test_required_unavailable_analysis_is_not_complete(status):
     ]
     assert _aggregate_status(analyses) == "partial"
     assert _aggregate_status(analyses[1:]) == status
+
+
+@pytest.mark.parametrize("source_text", ["x = 1\n", "def broken(:\n"])
+def test_sarif_survives_human_report_generation_failure(tmp_path, source_text):
+    source = tmp_path / "server.py"
+    source.write_text(source_text, encoding="utf-8")
+    sarif = tmp_path / "result.sarif"
+    human = tmp_path / "result.md"
+    with patch(
+        "mcp_auditor.analyzer.MarkdownReporter.generate", side_effect=RuntimeError("report failed")
+    ):
+        output = CliRunner().invoke(
+            main, [str(source), "--format", "markdown", "-o", str(human),
+                   "--sarif-output", str(sarif), "--fail-on", "none"]
+        )
+    assert output.exit_code == (4 if source_text == "x = 1\n" else 5)
+    assert "report" in output.output.lower()
+    assert not human.exists()
+    invocation = json.loads(sarif.read_text(encoding="utf-8"))["runs"][0]["invocations"][0]
+    assert invocation["executionSuccessful"] is (source_text == "x = 1\n")
+
+
+def test_combined_reports_run_analysis_and_enrichment_once(tmp_path):
+    source = tmp_path / "server.py"
+    source.write_text(
+        "import requests\n@mcp.tool()\ndef tool(url):\n    requests.get(url)\n",
+        encoding="utf-8",
+    )
+    analyzer = Analyzer()
+    with (
+        patch.object(analyzer, "scan", wraps=analyzer.scan) as scan,
+        patch("mcp_auditor.analyzer.Analyzer", return_value=analyzer),
+        patch("mcp_auditor.reasoner.claude_provider.ClaudeProvider") as provider,
+    ):
+        provider.return_value.analyze_batch.side_effect = lambda findings: findings
+        output = CliRunner().invoke(
+            main, [str(source), "--format", "markdown", "-o", str(tmp_path / "report.md"),
+                   "--sarif-output", str(tmp_path / "report.sarif"), "--llm", "--fail-on", "none"]
+        )
+    assert output.exit_code == 0, (output.output, output.exception)
+    assert scan.call_count == 1
+    assert provider.return_value.analyze_batch.call_count == 1
+    assert provider.return_value.analyze_batch.call_args.args[0]
+    assert (tmp_path / "report.md").exists()
+    assert (tmp_path / "report.sarif").exists()

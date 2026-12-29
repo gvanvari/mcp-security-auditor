@@ -137,12 +137,11 @@ The combined SARIF retains available findings and aggregates completion status
 and diagnostics across files. It is not published as an output when a part is
 missing, cannot be parsed, lacks required merge or status fields, is
 inconsistent, or cannot be merged. These checks do not validate the full SARIF
-standard. A separately generated human-readable report failure fails the
+standard. Each file is scanned once; that scan produces both SARIF and the
+requested human-readable report. A human-readable report failure fails the
 action and suppresses `report-path`, but valid SARIF remains available.
-Existing files in the report directory may be stale. The action scans each
-file separately for SARIF and human-readable output; inconsistent completion
-status between those passes is an error. Paths containing newlines or
-carriage returns are rejected.
+Existing files in the report directory may be stale. Paths containing newlines
+or carriage returns are rejected.
 
 The example uses `continue-on-error` to permit uploading available SARIF and
 then explicitly restores the failed outcome. Do not upload an empty
