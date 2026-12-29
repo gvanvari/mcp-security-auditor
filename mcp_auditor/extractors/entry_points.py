@@ -44,11 +44,13 @@ def _is_mcp_tool_func(node: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
 class EntryPointExtractor:
     """Lists @mcp.tool() functions in a file as ToolEntryPoints."""
 
-    def extract(self, file_path: str) -> List[ToolEntryPoint]:
+    def extract(self, file_path: str, *, strict: bool = False) -> List[ToolEntryPoint]:
         source = Path(file_path).read_text(encoding="utf-8")
         try:
             tree = ast.parse(source, filename=file_path)
         except SyntaxError:
+            if strict:
+                raise
             return []
 
         entry_points: List[ToolEntryPoint] = []

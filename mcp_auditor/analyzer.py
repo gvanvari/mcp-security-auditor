@@ -21,7 +21,8 @@ from pydantic import BaseModel, Field
 from rich.console import Console
 
 from mcp_auditor.kb.router import KBRouter
-from mcp_auditor.extractors.ast_extractor import ASTExtractor
+from mcp_auditor.extractors.ast_extractor import ASTExtractor, _MAX_FILE_SIZE_BYTES
+from mcp_auditor.extractors.entry_points import EntryPointExtractor, ToolEntryPoint
 from mcp_auditor.extractors.threat_vector import EnrichedFinding, ScanResult, ThreatVector
 from mcp_auditor.extractors.tool_description_analyzer import ToolDescriptionAnalyzer
 from mcp_auditor.reasoner.llm_provider import (
@@ -64,6 +65,7 @@ class ScanEnvelope(BaseModel):
     status: Literal["complete", "partial", "failed", "skipped", "unsupported"]
     analyses: List[AnalysisResult]
     findings: List[EnrichedFinding]
+    entry_points: List[ToolEntryPoint] = Field(default_factory=list)
 
 
 class IncompleteScanError(RuntimeError):
@@ -84,7 +86,9 @@ def _aggregate_status(
         return "partial"
     if required and all(analysis.status == "skipped" for analysis in required):
         return "skipped"
-    if required and all(analysis.status == "unsupported" for analysis in required):
+    if required and any(analysis.status == "unsupported" for analysis in required) and all(
+        analysis.status in ("skipped", "unsupported") for analysis in required
+    ):
         return "unsupported"
     return "failed"
 
@@ -128,6 +132,8 @@ class Analyzer:
         file_path: str,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        *,
+        components: Optional[set[str]] = None,
     ) -> List[EnrichedFinding]:
         """
         Run the full pipeline, raising if required analysis is incomplete.
@@ -135,7 +141,7 @@ class Analyzer:
         Returns list[EnrichedFinding] sorted CRITICAL → LOW.
         LLM phase is skipped unless a provider or api_key is supplied.
         """
-        result = self.scan(file_path, api_key=api_key, model=model)
+        result = self.scan(file_path, api_key=api_key, model=model, components=components)
         if result.status != "complete":
             raise IncompleteScanError(result)
         return result.findings
@@ -145,6 +151,8 @@ class Analyzer:
         file_path: str,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        *,
+        components: Optional[set[str]] = None,
     ) -> ScanEnvelope:
         """Run the pipeline and return findings with per-analysis status."""
         if self._provider is not None and (api_key is not None or model is not None):
@@ -167,37 +175,73 @@ class Analyzer:
                     parse_warning=f"Could not read source file ({type(exc).__name__}).",
                 )
 
-        ast_result = extract(self._ast_extractor)
-        desc_result = extract(self._desc_analyzer)
+        selected = {"ast", "tool_descriptions"} if components is None else set(components)
+        results = []
         statuses: dict[str, Literal["complete", "partial", "failed"]] = {
             "ok": "complete",
             "partial": "partial",
             "failed": "failed",
         }
-        analyses = [
-            AnalysisResult(
-                id=analysis_id,
-                status=statuses[result.parse_status],
-                required=True,
-                messages=[result.parse_warning] if result.parse_warning else [],
-            )
-            for analysis_id, result in (
-                ("ast", ast_result),
-                ("tool_descriptions", desc_result),
-            )
-        ]
+        analyses = []
+        for analysis_id, extractor in (
+            ("ast", self._ast_extractor),
+            ("tool_descriptions", self._desc_analyzer),
+        ):
+            if analysis_id in selected:
+                result = extract(extractor)
+                results.append(result)
+                analyses.append(AnalysisResult(
+                    id=analysis_id,
+                    status=statuses[result.parse_status],
+                    required=True,
+                    messages=[result.parse_warning] if result.parse_warning else [],
+                ))
+            else:
+                analyses.append(AnalysisResult(
+                    id=analysis_id, status="skipped", required=True,
+                    messages=["Analysis was not selected."],
+                ))
+
+        entry_points: List[ToolEntryPoint] = []
+        if "metadata" in selected:
+            metadata_error = None
+            try:
+                if Path(file_path).stat().st_size > _MAX_FILE_SIZE_BYTES:
+                    metadata_error = "Source file exceeds the scan size limit."
+                else:
+                    entry_points = EntryPointExtractor().extract(file_path, strict=True)
+            except SyntaxError:
+                metadata_error = "Could not parse source file (SyntaxError)."
+            except UnicodeError:
+                metadata_error = "Could not decode source file as UTF-8."
+            except OSError as exc:
+                metadata_error = f"Could not read source file ({type(exc).__name__})."
+            if metadata_error:
+                analyses.append(AnalysisResult(
+                    id="metadata", status="failed", required=True,
+                    messages=[metadata_error],
+                ))
+            else:
+                analyses.append(AnalysisResult(id="metadata", status="complete", required=True))
+        for component in sorted(selected - {"ast", "tool_descriptions", "metadata"}):
+            analyses.append(AnalysisResult(
+                id=component, status="unsupported", required=True,
+                messages=["Unknown analysis component."],
+            ))
 
         # P3-1: the two extractors can independently flag the same sink
         # (e.g. a docstring-level pattern that also matches an AST rule at
         # the same line) — dedup by (location, rule_id) before routing so
         # the same finding never appears twice in a report.
-        combined_vectors = _dedup_vectors(ast_result.findings + desc_result.findings)
+        combined_vectors = _dedup_vectors(
+            [finding for result in results for finding in result.findings]
+        )
 
         # Build a merged ScanResult for the router
         merged = ScanResult(
             file_path=file_path,
             findings=combined_vectors,
-            parse_status=ast_result.parse_status,
+            parse_status=results[0].parse_status if results else "failed",
         )
 
         # Phase 2 — KB routing
@@ -205,7 +249,9 @@ class Analyzer:
 
         # Phase 3 — LLM reasoning (optional)
         llm_requested = self._provider is not None or api_key is not None
-        if llm_requested and _aggregate_status(analyses, has_findings=bool(enriched)) != "failed":
+        if llm_requested and (
+            enriched or any(result.parse_status != "failed" for result in results)
+        ):
             eligible = [f for f in enriched if f.effective_routing in LLMProvider._NEEDS_LLM]
             try:
                 provider = self._provider
@@ -258,7 +304,7 @@ class Analyzer:
                     id="llm",
                     status="skipped",
                     required=True,
-                    messages=["LLM enrichment was not run because extraction failed."],
+                    messages=["LLM enrichment was not run because security analysis did not complete."],
                 )
             )
         else:
@@ -280,6 +326,7 @@ class Analyzer:
             status=_aggregate_status(analyses, has_findings=bool(enriched)),
             analyses=analyses,
             findings=enriched,
+            entry_points=entry_points,
         )
 
 

@@ -81,10 +81,37 @@ the explanations, remediation, references, and routing associated with rule
 IDs; it does **not** replace the built-in Python detection logic. Findings
 without a matching rule receive fallback metadata.
 
-The native AST and tool-description analyzers are currently constructed by
-`Analyzer`; they are not separately selectable or injectable through this API.
-Report formats and failure thresholds are selectable, but this is not a
-general-purpose scanner or reporter plugin framework.
+### Selecting native analyses
+
+By default, both `ast` (generic sink detection) and `tool_descriptions`
+(description rules) run. Python callers may explicitly select either or both:
+
+```python
+result = Analyzer().scan("path/to/server.py", components={"tool_descriptions"})
+```
+
+Omitted security analyses are recorded as required but skipped, so reduced
+coverage is incomplete. Unknown components are reported as unsupported.
+An empty selection does not constitute a completed scan.
+
+The optional `metadata` component lists candidate decorated tools without
+executing the source:
+
+```python
+result = Analyzer().scan("path/to/server.py", components={"metadata"})
+for tool in result.entry_points:
+    print(tool.name, tool.params, tool.lineno, tool.end_lineno)
+```
+
+Metadata-only results do not include security findings and have incomplete
+security coverage. Decorator matching is heuristic: it does not establish
+runtime registration or execution. Parse and source access failures are reported
+in the metadata analysis status. Metadata extraction can also be selected
+alongside the two security analyses. `Analyzer.analyze()` accepts the same
+selection but raises `IncompleteScanError` for incomplete coverage.
+
+The CLI continues to run both security analyses. This is not a general-purpose
+scanner or reporter plugin framework.
 
 ## GitHub Action
 
