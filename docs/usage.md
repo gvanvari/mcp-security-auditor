@@ -23,6 +23,9 @@ mcp-auditor path/to/mcp_server.py --format markdown -o report.md
 # Save SARIF for an integration
 mcp-auditor path/to/mcp_server.py --format sarif -o results.sarif
 
+# Save versioned JSON for an integration
+mcp-auditor path/to/mcp_server.py --format json -o results.json
+
 # Recursively scan a directory and produce individual and aggregate reports
 mcp-auditor-all path/to/project --output-dir audit-reports
 ```
@@ -32,7 +35,7 @@ Directory scans exclude directories such as `.venv`, `node_modules`, and
 exclusions. Analysis is within individual files; cross-file data flow is not
 tracked.
 
-Markdown, HTML, and SARIF reports do not directly include the raw finding
+Markdown, HTML, SARIF, and JSON reports do not directly include the raw finding
 evidence field. They can still contain sensitive information in paths,
 descriptions, and optional model output; review reports before sharing them.
 Python finding objects and baseline files may contain raw evidence. Existing

@@ -32,6 +32,29 @@ the failure category without including the provider's error text.
 incomplete scan it raises `IncompleteScanError`, whose `result` attribute
 contains the status, warnings, and any partial findings.
 
+### Versioned JSON
+
+The single-file CLI supports `--format json`; Python callers can serialize a
+scan with `JSONReporter().generate(result, revision="known-source-revision")`.
+The optional revision is supplied by the caller and is not independently
+verified; the CLI leaves it null. The `source` object identifies the auditor
+and its installed version, or null when the version is unavailable.
+
+JSON schema version `1.0` includes scan status, per-analysis status and
+messages, and findings with rule and source, severity, confidence,
+reachability, location, remediation, CWE, suppression and a version-1 baseline
+fingerprint. The native detector's pre-adjustment severity is not retained and
+is therefore null; the current severity is `normalized`. A structured line is
+null when the original location is approximate or cannot be reliably parsed;
+the original location string remains available. Fingerprints use the existing
+baseline algorithm and change when the rule, path, line or evidence changes.
+
+The JSON does not directly include the raw evidence field. Paths, descriptions
+and model output can still contain sensitive information. Review reports before
+sharing. Fields may be added within schema version `1.0`; consumers should
+ignore fields they do not recognize. `JSONScanReport` provides a Pydantic
+validation model for this version.
+
 ### Reasoning providers
 
 Pass an `LLMProvider` instance to enable a different reasoning implementation:

@@ -33,6 +33,7 @@ from mcp_auditor.reasoner.llm_provider import (
 from mcp_auditor.reporters.markdown_reporter import MarkdownReporter
 from mcp_auditor.reporters.sarif_reporter import SARIFReporter
 from mcp_auditor.reporters.html_reporter import HTMLReporter
+from mcp_auditor.reporters.json_reporter import JSONReporter
 from mcp_auditor.reporters.comparison_reporter import ComparisonReporter
 from mcp_auditor.reporters.metrics_reporter import MetricsReporter
 from mcp_auditor.reporters.attack_surface_reporter import AttackSurfaceReporter
@@ -324,7 +325,7 @@ def _scan_notifications(result: ScanEnvelope) -> List[str]:
 @click.option(
     "--format",
     "output_format",
-    type=click.Choice(["markdown", "sarif", "html", "both"], case_sensitive=False),
+    type=click.Choice(["markdown", "sarif", "html", "json", "both"], case_sensitive=False),
     default="markdown",
     show_default=True,
     help="Output format.",
@@ -442,6 +443,10 @@ def main(
 
     if output_format == "html":
         report = HTMLReporter().generate(findings, file_path=file, scan_status=result.status)
+        _write_or_print(report, output)
+
+    if output_format == "json":
+        report = JSONReporter().generate(result.model_copy(update={"findings": findings}))
         _write_or_print(report, output)
 
     if output_format in ("sarif", "both"):
