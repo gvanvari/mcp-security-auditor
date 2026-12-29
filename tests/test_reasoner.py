@@ -14,11 +14,13 @@ Test classes:
 from __future__ import annotations
 
 import socket
+import traceback
 from unittest.mock import MagicMock, patch
 
+import anthropic
 import pytest
 
-from mcp_auditor.analyzer import Analyzer
+from mcp_auditor.analyzer import Analyzer, IncompleteScanError
 from mcp_auditor.extractors.threat_vector import (
     Confidence,
     EnrichedFinding,
@@ -31,7 +33,7 @@ from mcp_auditor.reasoner.claude_provider import (
     _SYSTEM_PROMPT,
     _build_prompt,
 )
-from mcp_auditor.reasoner.llm_provider import LLMProvider
+from mcp_auditor.reasoner.llm_provider import LLMBatchError, LLMProvider, LLMProviderError
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +319,14 @@ class TestAnalyzeBatch:
         results = self.provider.analyze_batch([])
         assert results == []
 
+    def test_batch_failure_does_not_render_provider_error_details(self):
+        finding = _make_finding("NEEDS_CONTEXT")
+        with patch.object(self.provider, "_call_llm", side_effect=TimeoutError("secret-value")):
+            with pytest.raises(LLMBatchError) as exc:
+                self.provider.analyze_batch([finding])
+        assert exc.value.failure_kind == "timeout"
+        assert "secret-value" not in "".join(traceback.format_exception(exc.value))
+
 
 class _RecordingProvider(LLMProvider):
     def __init__(self):
@@ -350,6 +360,107 @@ def mixed_routing_source(tmp_path):
 
 
 class TestAnalyzerProviderSelection:
+    def test_partial_provider_failure_preserves_completed_work(self, tmp_path, monkeypatch):
+        source = tmp_path / "server.py"
+        source.write_text(
+            "import requests\nimport os\n"
+            "@mcp.tool()\ndef run(url, key):\n"
+            "    requests.get(url)\n    os.getenv(key)\n",
+            encoding="utf-8",
+        )
+        provider = _RecordingProvider()
+        monkeypatch.setattr(socket.socket, "connect", lambda *args: pytest.fail("network call"))
+        with patch.object(
+            provider, "_call_llm", side_effect=["completed analysis", TimeoutError("secret-value")]
+        ):
+            result = Analyzer(provider=provider).scan(str(source))
+
+        assert result.status == "partial"
+        assert result.analyses[-1].id == "llm"
+        assert result.analyses[-1].required
+        assert result.analyses[-1].status == "partial"
+        assert "timed out" in " ".join(result.analyses[-1].messages).lower()
+        assert "secret-value" not in result.model_dump_json()
+        assert len(result.findings) == 2
+        assert [finding.llm_analysis for finding in result.findings].count("completed analysis") == 1
+        assert [finding.llm_analysis for finding in result.findings].count(None) == 1
+
+        with patch.object(provider, "_call_llm", side_effect=TimeoutError("secret-value")):
+            with pytest.raises(IncompleteScanError) as exc:
+                Analyzer(provider=provider).analyze(str(source))
+        assert exc.value.result.status == "partial"
+        assert len(exc.value.result.findings) == 2
+
+    def test_batch_provider_operational_failure_preserves_deterministic_findings(
+        self, mixed_routing_source
+    ):
+        provider = _RecordingProvider()
+        with patch.object(
+            provider, "analyze_batch", side_effect=LLMProviderError("secret-value")
+        ):
+            result = Analyzer(provider=provider).scan(str(mixed_routing_source))
+
+        assert result.status == "partial"
+        assert result.analyses[-1].status == "failed"
+        assert len(result.findings) == 2
+        assert all(f.llm_analysis is None for f in result.findings)
+        assert "secret-value" not in result.model_dump_json()
+
+    def test_batch_override_can_preserve_a_completed_prefix(self, mixed_routing_source):
+        provider = _RecordingProvider()
+
+        def partial_batch(findings):
+            completed = [findings[0].model_copy(update={"llm_analysis": "completed analysis"})]
+            raise LLMBatchError(completed, LLMProviderError("secret-value"))
+
+        with patch.object(provider, "analyze_batch", side_effect=partial_batch):
+            result = Analyzer(provider=provider).scan(str(mixed_routing_source))
+
+        assert result.status == "partial"
+        assert result.analyses[-1].status == "partial"
+        assert sum(f.llm_analysis == "completed analysis" for f in result.findings) == 1
+        assert "secret-value" not in result.model_dump_json()
+
+    def test_partial_extraction_remains_incomplete_when_enrichment_fails(
+        self, mixed_routing_source
+    ):
+        provider = _RecordingProvider()
+        analyzer = Analyzer(provider=provider)
+        partial = analyzer._ast_extractor.analyze(str(mixed_routing_source))
+        partial.parse_status = "partial"
+        partial.parse_warning = "source analysis incomplete"
+        with (
+            patch.object(analyzer._ast_extractor, "analyze", return_value=partial),
+            patch.object(provider, "_call_llm", side_effect=TimeoutError()),
+        ):
+            result = analyzer.scan(str(mixed_routing_source))
+
+        assert result.status == "partial"
+        assert result.analyses[0].status == "partial"
+        assert result.analyses[0].messages == ["source analysis incomplete"]
+        assert result.analyses[-1].status == "failed"
+        assert result.findings
+
+    @pytest.mark.parametrize(
+        ("error", "message"),
+        [
+            (anthropic.APITimeoutError(request=MagicMock()), "timed out"),
+            (anthropic.APIConnectionError(request=MagicMock()), "provider failed"),
+        ],
+    )
+    def test_anthropic_transport_errors_preserve_findings(
+        self, mixed_routing_source, error, message
+    ):
+        provider = _make_provider()
+        with patch.object(provider._client.messages, "create", side_effect=error):
+            result = Analyzer(provider=provider).scan(str(mixed_routing_source))
+
+        assert result.status == "partial"
+        assert result.analyses[-1].status == "failed"
+        assert message in " ".join(result.analyses[-1].messages).lower()
+        assert len(result.findings) == 2
+        assert all(f.llm_analysis is None for f in result.findings)
+
     def test_injected_provider_receives_only_eligible_findings(
         self, mixed_routing_source, monkeypatch
     ):

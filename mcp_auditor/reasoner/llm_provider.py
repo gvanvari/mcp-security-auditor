@@ -15,8 +15,32 @@ Routing contract (also enforced by the analyzer before dispatch):
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Literal
 
 from mcp_auditor.extractors.threat_vector import EnrichedFinding
+
+
+class LLMProviderError(RuntimeError):
+    """Expected operational failure from a reasoning provider."""
+
+
+class LLMConfigurationError(LLMProviderError):
+    """Provider credentials or configuration are unavailable."""
+
+
+class LLMBatchError(LLMProviderError):
+    """A sequential batch stopped after producing some results."""
+
+    def __init__(
+        self, completed: list[EnrichedFinding], failure: LLMProviderError | TimeoutError
+    ) -> None:
+        super().__init__("LLM batch did not complete")
+        self.completed = completed
+        self.failure_kind: Literal["timeout", "configuration", "provider"] = (
+            "timeout" if isinstance(failure, TimeoutError)
+            else "configuration" if isinstance(failure, LLMConfigurationError)
+            else "provider"
+        )
 
 
 class LLMProvider(ABC):
@@ -57,7 +81,13 @@ class LLMProvider(ABC):
         subclasses that can batch API calls for efficiency.
         Order is preserved.
         """
-        return [self.analyze(f) for f in findings]
+        completed: list[EnrichedFinding] = []
+        for finding in findings:
+            try:
+                completed.append(self.analyze(finding))
+            except (LLMProviderError, TimeoutError) as exc:
+                raise LLMBatchError(completed, exc) from None
+        return completed
 
     @abstractmethod
     def _call_llm(self, finding: EnrichedFinding) -> str:
