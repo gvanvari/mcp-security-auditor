@@ -1,22 +1,21 @@
 id: MCP-DESER-002
-title: "Arbitrary code execution via unsafe yaml.load"
+title: "Potentially unsafe yaml.load loader"
 severity: CRITICAL
 owasp_llm: LLM08
 cwe: CWE-502
 
 description: >
-  A call to yaml.load() was detected without an explicit SafeLoader.
-  PyYAML's default loader supports tags like !!python/object/apply that
-  construct and call arbitrary Python objects while parsing — the same
-  capability pickle has. If the YAML document originates from outside
-  the process, parsing it with the unsafe loader is equivalent to running
-  attacker-supplied code inside the MCP server process.
+  A call to yaml.load() was detected without a recognized safe loader.
+  An unsafe loader can construct arbitrary Python objects from YAML tags,
+  potentially executing attacker-supplied code when parsing untrusted input.
+  An omitted loader does not establish unsafe behavior: this depends on the
+  target's PyYAML version, and some versions require a loader argument.
+  A dynamically selected or otherwise unresolved loader requires review.
 
 remediation: >
   Replace yaml.load(data) with yaml.safe_load(data), or pass
-  Loader=yaml.SafeLoader explicitly if you need load()'s extra options.
-  SafeLoader restricts construction to simple Python types (dict, list,
-  str, int, float, bool, None) and cannot invoke arbitrary code.
+  Loader=yaml.SafeLoader explicitly where appropriate. Verify the selected
+  loader, library version, and origin of the input.
 
 references:
   - "OWASP LLM08: Excessive Agency"
