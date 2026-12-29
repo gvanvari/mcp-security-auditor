@@ -48,6 +48,17 @@ rule metadata and references.
 | `MCP-SEC-001` | Environment-variable access; it does not prove a secret was exposed. |
 | `MCP-DESER-001/002` | Supported `pickle` and YAML deserialization patterns. |
 
+For YAML, recognized PyYAML `SafeLoader` and `CSafeLoader` imports are
+accepted in positional or keyword form. Other or unresolved loaders remain
+findings for review. An omitted loader does not prove unsafe behavior: it
+depends on the target's PyYAML version, and some versions require a loader.
+Import resolution is static and conservative, not a proof of runtime bindings.
+
+YAML finding evidence has changed to avoid claiming that an unknown loader is
+unsafe. Because baseline fingerprints include evidence, previously accepted
+YAML findings may reappear. Review them and update the baseline as needed;
+finding counts and CI outcomes can change.
+
 ## Optional LLM enrichment
 
 By default, the auditor does not contact an external service or require

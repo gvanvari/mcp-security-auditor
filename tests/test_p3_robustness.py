@@ -238,6 +238,84 @@ class TestUnsafeDeserializationDetector:
         rule_ids = [x.rule_id for x in result.findings]
         assert "MCP-DESER-002" not in rule_ids
 
+    @pytest.mark.parametrize(
+        ("imports", "call"),
+        [
+            ("import yaml", "yaml.load(text, yaml.SafeLoader)"),
+            ("import yaml as y", "y.load(text, y.CSafeLoader)"),
+            ("from yaml import load, SafeLoader", "load(text, Loader=SafeLoader)"),
+            ("from yaml import load, SafeLoader as Safe", "load(text, Safe)"),
+            ("from yaml import load, CSafeLoader as Safe", "load(text, Loader=Safe)"),
+        ],
+    )
+    def test_yaml_load_with_resolved_safe_loader_not_flagged(self, tmp_path, imports, call):
+        f = tmp_path / "server.py"
+        f.write_text(f"{imports}\n{call}\n", encoding="utf-8")
+        result = ASTExtractor().analyze(str(f))
+        assert result.parse_status == "ok"
+        assert not any(x.rule_id == "MCP-DESER-002" for x in result.findings)
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "yaml.load(text, yaml.Loader)",
+            "yaml.load(text, Loader=yaml.UnsafeLoader)",
+            "yaml.load(text, Loader=loader)",
+            "yaml.load(text, Loader=SafeLoader)",
+            "yaml.load(text, Loader=other.SafeLoader)",
+            "yaml.load(text, yaml.Loader, Loader=yaml.SafeLoader)",
+            "yaml.load(text, *args, Loader=yaml.SafeLoader)",
+            "yaml.load(text, Loader=yaml.SafeLoader, **kwargs)",
+        ],
+    )
+    def test_yaml_load_with_unsafe_or_unresolved_loader_flagged(self, tmp_path, call):
+        f = tmp_path / "server.py"
+        f.write_text(f"import yaml\n{call}\n", encoding="utf-8")
+        result = ASTExtractor().analyze(str(f))
+        assert result.parse_status == "ok"
+        assert any(x.rule_id == "MCP-DESER-002" for x in result.findings)
+
+    def test_yaml_missing_loader_description_is_version_aware(self, tmp_path):
+        f = tmp_path / "server.py"
+        f.write_text(_YAML_UNSAFE_SOURCE, encoding="utf-8")
+        result = ASTExtractor().analyze(str(f))
+        finding = next(x for x in result.findings if x.rule_id == "MCP-DESER-002")
+        assert "version" in finding.description.lower()
+        assert "defaults to unsafe" not in finding.evidence.lower()
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "import yaml\nfrom yaml import SafeLoader\n"
+            "def run(SafeLoader):\n    yaml.load(text, SafeLoader)\n",
+            "import yaml\nyaml = other\nyaml.load(text, yaml.SafeLoader)\n",
+            "import yaml\nfrom yaml import SafeLoader\n"
+            "from other import SafeLoader\nyaml.load(text, SafeLoader)\n",
+            "import yaml\nfrom .yaml import SafeLoader\nyaml.load(text, SafeLoader)\n",
+            "import yaml\nyaml.SafeLoader = yaml.Loader\n"
+            "yaml.load(text, yaml.SafeLoader)\n",
+        ],
+    )
+    def test_yaml_rebound_loader_names_remain_reviewable(self, tmp_path, source):
+        f = tmp_path / "server.py"
+        f.write_text(source, encoding="utf-8")
+        result = ASTExtractor().analyze(str(f))
+        assert result.parse_status == "ok"
+        assert any(x.rule_id == "MCP-DESER-002" for x in result.findings)
+
+    def test_yaml_analysis_does_not_execute_source(self, tmp_path):
+        marker = tmp_path / "executed"
+        f = tmp_path / "server.py"
+        f.write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+            "import yaml\nyaml.load(text, yaml.Loader)\n",
+            encoding="utf-8",
+        )
+        result = ASTExtractor().analyze(str(f))
+        assert result.parse_status == "ok"
+        assert any(x.rule_id == "MCP-DESER-002" for x in result.findings)
+        assert not marker.exists()
+
     def test_yaml_safe_load_not_flagged(self, tmp_path):
         f = tmp_path / "server.py"
         f.write_text(_YAML_SAFE_LOAD_SOURCE, encoding="utf-8")

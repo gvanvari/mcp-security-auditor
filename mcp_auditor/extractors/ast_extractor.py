@@ -108,19 +108,37 @@ class _ImportMap:
         self._alias_map: dict[str, str] = {}
         # local_name → (canonical_module, original_attr)  (e.g. "get" → ("requests", "get"))
         self._from_map: dict[str, tuple[str, str]] = {}
+        self._rebound_names: set[str] = set()
+        self._rebound_attributes: set[str] = set()
+        self._relative_import_names: set[str] = set()
+        self._import_bindings: dict[str, set[tuple[str, str]]] = {}
         self._build(tree)
 
     def _build(self, tree: ast.Module) -> None:
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                self._rebound_names.add(node.id)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                self._rebound_attributes.add(node.attr)
+            elif isinstance(node, ast.arg):
+                self._rebound_names.add(node.arg)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                self._rebound_names.add(node.name)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                self._rebound_names.add(node.name)
+            elif isinstance(node, ast.Import):
                 for alias in node.names:
                     local = alias.asname if alias.asname else alias.name
                     self._alias_map[local] = alias.name
+                    self._import_bindings.setdefault(local, set()).add((alias.name, ""))
             elif isinstance(node, ast.ImportFrom):
                 module = node.module or ""
                 for alias in node.names:
                     local = alias.asname if alias.asname else alias.name
                     self._from_map[local] = (module, alias.name)
+                    self._import_bindings.setdefault(local, set()).add((module, alias.name))
+                    if node.level:
+                        self._relative_import_names.add(local)
 
     def resolve_attr_module(self, local_name: str) -> str:
         """
@@ -150,6 +168,28 @@ class _ImportMap:
             return False
         entry = self._from_map.get(node.func.id)
         return entry is not None and entry[0] == canonical_module and entry[1] == attr
+
+    def is_from_import_name(self, node: ast.expr, canonical_module: str, names: set[str]) -> bool:
+        if not isinstance(node, ast.Name):
+            return False
+        entry = self._from_map.get(node.id)
+        return (
+            node.id not in self._rebound_names
+            and node.id not in self._relative_import_names
+            and len(self._import_bindings.get(node.id, ())) == 1
+            and entry is not None
+            and entry[0] == canonical_module
+            and entry[1] in names
+            and entry[1] not in self._rebound_attributes
+        )
+
+    def is_imported_module_attribute(self, name: str, canonical_module: str, attr: str) -> bool:
+        return (
+            name not in self._rebound_names
+            and attr not in self._rebound_attributes
+            and len(self._import_bindings.get(name, ())) == 1
+            and self._alias_map.get(name) == canonical_module
+        )
 
     def matches(self, node: ast.Call, canonical_module: str, attr: str) -> bool:
         """
@@ -608,10 +648,9 @@ def _detect_unsafe_deserialization(
       - pickle.loads(...) / pickle.load(...) — unpickling reconstructs
         arbitrary Python objects via __reduce__; there is no safe way to
         feed it attacker-controlled bytes.
-      - yaml.load(...) without an explicit Safe*Loader — PyYAML's default
-        Loader supports the same object-construction tags as pickle.
-        yaml.safe_load() and yaml.load(..., Loader=yaml.SafeLoader) are
-        not flagged.
+      - yaml.load(...) without a recognized safe loader — unsafe loaders can
+        construct Python objects; omitted loader behavior depends on version.
+        Recognized positional and keyword safe loaders are not flagged.
 
     Aliased imports and from-imports are resolved via import_map when provided.
     """
@@ -659,10 +698,27 @@ def _detect_unsafe_deserialization(
         if not matched_yaml:
             continue
 
-        loader_kw = next((kw for kw in node.keywords if kw.arg == "Loader"), None)
-        loader_is_safe = loader_kw is not None and (
-            (isinstance(loader_kw.value, ast.Attribute) and loader_kw.value.attr in SAFE_LOADER_NAMES)
-            or (isinstance(loader_kw.value, ast.Name) and loader_kw.value.id in SAFE_LOADER_NAMES)
+        loader_keywords = [kw.value for kw in node.keywords if kw.arg == "Loader"]
+        unpacked = any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+            kw.arg is None for kw in node.keywords
+        )
+        loader: ast.expr | None = None
+        if not unpacked:
+            if len(node.args) == 2 and not loader_keywords:
+                loader = node.args[1]
+            elif len(node.args) <= 1 and len(loader_keywords) == 1:
+                loader = loader_keywords[0]
+
+        loader_is_safe = (
+            isinstance(loader, ast.Attribute)
+            and isinstance(loader.value, ast.Name)
+            and loader.attr in SAFE_LOADER_NAMES
+            and import_map is not None
+            and import_map.is_imported_module_attribute(loader.value.id, "yaml", loader.attr)
+        ) or (
+            loader is not None
+            and import_map is not None
+            and import_map.is_from_import_name(loader, "yaml", SAFE_LOADER_NAMES)
         )
         if loader_is_safe:
             continue
@@ -671,9 +727,9 @@ def _detect_unsafe_deserialization(
         reach = taint.classify(arg_node) if (taint and arg_node) else "unknown"
         sev, conf = _adjust_for_reachability(Severity.CRITICAL, Confidence.PROPOSED, reach)
         evidence = (
-            "yaml.load(...) [no Loader= — defaults to unsafe]"
-            if loader_kw is None
-            else "yaml.load(..., Loader=<unsafe loader>)"
+            "yaml.load(...) [no explicit loader]"
+            if len(node.args) < 2 and not loader_keywords and not unpacked
+            else "yaml.load(...) [loader not verified safe]"
         )
         findings.append(ThreatVector(
             rule_id="MCP-DESER-002",
@@ -683,9 +739,10 @@ def _detect_unsafe_deserialization(
             location=f"{file_path}:{node.lineno}",
             evidence=evidence,
             description=(
-                "yaml.load() without an explicit SafeLoader can construct "
-                "arbitrary Python objects from YAML tags (e.g. !!python/object/apply), "
-                "making it equivalent to pickle for attacker-controlled input. "
+                "The yaml.load() loader could not be verified as safe. Unsafe "
+                "loaders can construct arbitrary Python objects from YAML tags. "
+                "When a loader is omitted, behavior depends on the PyYAML version; "
+                "some versions require a loader argument. "
                 "Use yaml.safe_load() or yaml.load(..., Loader=yaml.SafeLoader)."
             ),
             owasp_llm="LLM08",
