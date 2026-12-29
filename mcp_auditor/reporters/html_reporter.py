@@ -3,7 +3,7 @@ HTMLReporter — Phase 4 output for interactive human review.
 
 Renders a self-contained HTML file with:
 - Severity-coloured finding cards
-- Collapsible evidence / remediation sections
+- Collapsible finding details and remediation
 - Filter buttons by severity
 - No external dependencies (all CSS/JS inline)
 """
@@ -145,10 +145,6 @@ class HTMLReporter:
     <div class="section">
       <strong>📝 Description</strong>
       <p>{html.escape(v.description)}</p>
-    </div>
-    <div class="section">
-      <strong>🔍 Evidence</strong>
-      <pre><code>{html.escape(v.evidence)}</code></pre>
     </div>
     <div class="section">
       <strong>🛠 Remediation</strong>
