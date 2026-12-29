@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from rich.console import Console
 
 from mcp_auditor.kb.router import KBRouter
+from mcp_auditor.importers.sarif import SARIFImportError, import_sarif_file
 from mcp_auditor.extractors.ast_extractor import ASTExtractor
 from mcp_auditor.extractors.threat_vector import EnrichedFinding, ScanResult, ThreatVector
 from mcp_auditor.extractors.tool_description_analyzer import ToolDescriptionAnalyzer
@@ -321,7 +322,7 @@ def _scan_notifications(result: ScanEnvelope) -> List[str]:
 
 
 @click.command()
-@click.argument("file", type=click.Path(exists=True))
+@click.argument("file", type=click.Path(exists=True), required=False)
 @click.option(
     "--format",
     "output_format",
@@ -371,8 +372,15 @@ def _scan_notifications(result: ScanEnvelope) -> List[str]:
     default=False,
     help="Write current findings to the baseline file (see --baseline) instead of reporting, then exit.",
 )
+@click.option(
+    "--import-sarif",
+    "sarif_path",
+    type=click.Path(),
+    default=None,
+    help="Import a supported pre-generated SARIF report (JSON output only).",
+)
 def main(
-    file: str,
+    file: Optional[str],
     output_format: str,
     output: Optional[str],
     llm: bool,
@@ -380,8 +388,32 @@ def main(
     fail_on: str,
     baseline_path: Optional[str],
     write_baseline_flag: bool,
+    sarif_path: Optional[str],
 ) -> None:
     """Audit an MCP server Python file for security threats."""
+
+    if file is None and sarif_path is None:
+        raise click.UsageError("Provide a source file or --import-sarif.")
+    if sarif_path and output_format != "json":
+        raise click.UsageError("--import-sarif requires --format json.")
+    if sarif_path and write_baseline_flag:
+        raise click.UsageError("Cannot write a baseline while importing unverified results.")
+    if file is None and (llm or baseline_path):
+        raise click.UsageError("--llm and --baseline require a native source file.")
+
+    imported = None
+    if sarif_path:
+        try:
+            imported = import_sarif_file(sarif_path)
+        except SARIFImportError as exc:
+            raise click.ClickException(str(exc)) from exc
+        console.print("Imported scan completion is unverified.", style="yellow")
+    if file is None:
+        if imported is None:
+            raise click.UsageError("Provide a source file or --import-sarif.")
+        report = JSONReporter().generate_combined(None, [imported])
+        _write_or_print(report, output)
+        sys.exit(3)
 
     api_key: Optional[str] = None
     if llm:
@@ -425,10 +457,14 @@ def main(
         findings = apply_baseline(findings, file, load_baseline(baseline_path))
 
     if not findings and result.status == "complete":
-        console.print("[green]No findings detected.[/green]")
+        if imported is not None:
+            console.print("No native findings detected.")
+        else:
+            console.print("[green]No findings detected.[/green]")
     elif findings:
         suppressed_count = sum(1 for f in findings if f.suppressed)
-        summary = f"Found [bold red]{len(findings)}[/bold red] finding(s)"
+        category = "native " if imported is not None else ""
+        summary = f"Found [bold red]{len(findings)}[/bold red] {category}finding(s)"
         if suppressed_count:
             summary += f", [dim]{suppressed_count} suppressed[/dim]"
         console.print(summary + ".")
@@ -446,7 +482,11 @@ def main(
         _write_or_print(report, output)
 
     if output_format == "json":
-        report = JSONReporter().generate(result.model_copy(update={"findings": findings}))
+        json_result = result.model_copy(update={"findings": findings})
+        report = (
+            JSONReporter().generate_combined(json_result, [imported])
+            if imported else JSONReporter().generate(json_result)
+        )
         _write_or_print(report, output)
 
     if output_format in ("sarif", "both"):
@@ -462,7 +502,7 @@ def main(
     # P2-2) meets or exceeds --fail-on (P2-3, default HIGH — unchanged from
     # prior hardcoded behavior). constant-reachability findings and suppressed
     # findings (inline ignore or baseline) are reported but never fail CI.
-    if result.status != "complete":
+    if result.status != "complete" or imported is not None:
         sys.exit(3)
     if _exceeds_threshold(findings, fail_on):
         sys.exit(1)

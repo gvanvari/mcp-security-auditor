@@ -26,6 +26,9 @@ mcp-auditor path/to/mcp_server.py --format sarif -o results.sarif
 # Save versioned JSON for an integration
 mcp-auditor path/to/mcp_server.py --format json -o results.json
 
+# Import a supported pre-generated SARIF report without running its producer
+mcp-auditor --import-sarif external.sarif --format json -o imported.json
+
 # Recursively scan a directory and produce individual and aggregate reports
 mcp-auditor-all path/to/project --output-dir audit-reports
 ```
