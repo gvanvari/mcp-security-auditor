@@ -22,6 +22,7 @@ from rich.console import Console
 
 from mcp_auditor.kb.router import KBRouter
 from mcp_auditor.importers.sarif import SARIFImportError, import_sarif_file
+from mcp_auditor.importers.tool_context import attach_tool_context
 from mcp_auditor.extractors.ast_extractor import ASTExtractor
 from mcp_auditor.extractors.threat_vector import EnrichedFinding, ScanResult, ThreatVector
 from mcp_auditor.extractors.tool_description_analyzer import ToolDescriptionAnalyzer
@@ -379,6 +380,12 @@ def _scan_notifications(result: ScanEnvelope) -> List[str]:
     default=None,
     help="Import a supported pre-generated SARIF report (JSON output only).",
 )
+@click.option(
+    "--mcp-context-root",
+    type=click.Path(exists=True, file_okay=False),
+    default=None,
+    help="Associate imported source locations with candidate tools under this root.",
+)
 def main(
     file: Optional[str],
     output_format: str,
@@ -389,6 +396,7 @@ def main(
     baseline_path: Optional[str],
     write_baseline_flag: bool,
     sarif_path: Optional[str],
+    mcp_context_root: Optional[str],
 ) -> None:
     """Audit an MCP server Python file for security threats."""
 
@@ -396,6 +404,8 @@ def main(
         raise click.UsageError("Provide a source file or --import-sarif.")
     if sarif_path and output_format != "json":
         raise click.UsageError("--import-sarif requires --format json.")
+    if mcp_context_root is not None and not sarif_path:
+        raise click.UsageError("--mcp-context-root requires --import-sarif.")
     if sarif_path and write_baseline_flag:
         raise click.UsageError("Cannot write a baseline while importing unverified results.")
     if file is None and (llm or baseline_path):
@@ -407,6 +417,8 @@ def main(
             imported = import_sarif_file(sarif_path)
         except SARIFImportError as exc:
             raise click.ClickException(str(exc)) from exc
+        if mcp_context_root is not None:
+            imported = attach_tool_context(imported, mcp_context_root)
         console.print("Imported scan completion is unverified.", style="yellow")
     if file is None:
         if imported is None:

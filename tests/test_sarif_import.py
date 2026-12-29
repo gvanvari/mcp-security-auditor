@@ -261,3 +261,143 @@ def test_unverified_import_cannot_write_baseline(tmp_path):
     )
     assert output.exit_code != 0
     assert not baseline.exists()
+
+
+def test_optional_tool_context_uses_line_containment_without_changing_evidence(tmp_path):
+    from mcp_auditor.importers.sarif import parse_sarif
+    from mcp_auditor.importers.tool_context import attach_tool_context
+
+    source = tmp_path / "server.py"
+    source.write_text(
+        "@mcp.tool()\ndef outer():\n"
+        "    @mcp.tool()\n    def inner():\n"
+        "        return 1\n    return inner()\n"
+        "x = 1\n",
+        encoding="utf-8",
+    )
+    data = _report()
+    physical = data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    physical["artifactLocation"]["uri"] = "server.py"
+    physical["region"]["startLine"] = 5
+    original = parse_sarif(json.dumps(data))
+    result = attach_tool_context(original, str(tmp_path))
+
+    assert original.findings[0].context is None
+    finding = result.findings[0]
+    assert finding.message == original.findings[0].message
+    assert finding.context.basis == "line-containment"
+    assert finding.context.status == "ambiguous"
+    assert {candidate.name for candidate in finding.context.candidates} == {"outer", "inner"}
+
+    physical["region"]["startLine"] = 2
+    matching = attach_tool_context(parse_sarif(json.dumps(data)), str(tmp_path))
+    assert matching.findings[0].context.status == "matched"
+    assert [item.name for item in matching.findings[0].context.candidates] == ["outer"]
+
+    physical["region"]["startLine"] = 7
+    no_match = attach_tool_context(parse_sarif(json.dumps(data)), str(tmp_path))
+    assert no_match.findings[0].context.status == "no-match"
+    assert no_match.findings[0].context.candidates == []
+
+
+def test_context_rejects_missing_traversal_and_symlink_without_reading_source(tmp_path):
+    from mcp_auditor.importers.sarif import parse_sarif
+    from mcp_auditor.importers.tool_context import attach_tool_context
+
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("@mcp.tool()\ndef unsafe():\n    pass\n", encoding="utf-8")
+    (root / "link.py").symlink_to(outside)
+    (root / "linked-dir").symlink_to(tmp_path, target_is_directory=True)
+    data = _report()
+    physical = data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    physical["artifactLocation"]["uri"] = "link.py"
+    physical["region"]["startLine"] = 2
+    report = parse_sarif(json.dumps(data))
+    with (
+        patch("mcp_auditor.extractors.entry_points.EntryPointExtractor.extract_source") as extract,
+        patch("os.read", side_effect=AssertionError("unexpected source read")),
+    ):
+        for uri in (
+            "link.py", "linked-dir/outside.py", "missing.py", "../outside.py",
+            "https://example.invalid/x.py",
+            "link.py/", "link.py/.",
+        ):
+            location = report.findings[0].location.model_copy(update={"uri": uri})
+            finding = report.findings[0].model_copy(update={"location": location})
+            result = attach_tool_context(report.model_copy(update={"findings": [finding]}), str(root))
+            assert result.findings[0].context.status == "unavailable"
+        extract.assert_not_called()
+
+
+def test_cli_context_is_opt_in(tmp_path):
+    from click.testing import CliRunner
+    from mcp_auditor.analyzer import main
+
+    (tmp_path / "server.py").write_text(
+        "@mcp.tool()\ndef tool():\n    return 1\n", encoding="utf-8"
+    )
+    data = _report()
+    physical = data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    physical["artifactLocation"]["uri"] = "server.py"
+    physical["region"]["startLine"] = 3
+    report = tmp_path / "report.sarif"
+    report.write_text(json.dumps(data), encoding="utf-8")
+    output = CliRunner().invoke(
+        main, ["--import-sarif", str(report), "--format", "json", "--mcp-context-root", str(tmp_path)]
+    )
+    assert output.exit_code == 3, (output.output, output.exception)
+    context = json.loads(output.stdout)["imports"][0]["findings"][0]["context"]
+    assert context["status"] == "matched"
+    assert context["candidates"][0]["name"] == "tool"
+
+
+def test_context_reports_parse_failure_and_enforces_read_limit(tmp_path, monkeypatch):
+    from mcp_auditor.importers.sarif import parse_sarif
+    from mcp_auditor.importers import tool_context
+
+    source = tmp_path / "server.py"
+    source.write_text("def broken(:\n", encoding="utf-8")
+    data = _report()
+    physical = data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    physical["artifactLocation"]["uri"] = "server.py"
+    physical["region"]["startLine"] = 1
+    report = parse_sarif(json.dumps(data))
+    result = tool_context.attach_tool_context(report, str(tmp_path))
+    assert result.findings[0].context.status == "unavailable"
+    assert "parsed" in result.findings[0].context.message
+
+    monkeypatch.setattr(tool_context, "MAX_SOURCE_BYTES", 4)
+    result = tool_context.attach_tool_context(report, str(tmp_path))
+    assert result.findings[0].context.status == "unavailable"
+    assert "size limit" in result.findings[0].context.message
+
+
+def test_context_caches_sources_and_reports_file_limit(tmp_path, monkeypatch):
+    from mcp_auditor.importers.sarif import parse_sarif
+    from mcp_auditor.importers import tool_context
+
+    (tmp_path / "server.py").write_text(
+        "@mcp.tool()\ndef tool():\n    return 1\n", encoding="utf-8"
+    )
+    (tmp_path / "other.py").write_text("x = 1\n", encoding="utf-8")
+    data = _report()
+    result = data["runs"][0]["results"][0]
+    physical = result["locations"][0]["physicalLocation"]
+    physical["artifactLocation"]["uri"] = "server.py"
+    physical["region"]["startLine"] = 3
+    repeated = copy.deepcopy(result)
+    other = copy.deepcopy(result)
+    other["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] = "other.py"
+    data["runs"][0]["results"] = [result, repeated, other]
+    monkeypatch.setattr(tool_context, "MAX_CONTEXT_FILES", 1)
+
+    with patch.object(tool_context, "_read_source", wraps=tool_context._read_source) as read:
+        report = tool_context.attach_tool_context(parse_sarif(json.dumps(data)), str(tmp_path))
+
+    assert read.call_count == 1
+    assert [finding.context.status for finding in report.findings] == [
+        "matched", "matched", "unavailable"
+    ]
+    assert "limit" in report.findings[2].context.message
