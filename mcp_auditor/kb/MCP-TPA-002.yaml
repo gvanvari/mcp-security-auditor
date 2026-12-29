@@ -2,6 +2,8 @@ id: MCP-TPA-002
 title: "Hidden instruction markers in tool description"
 severity: CRITICAL
 owasp_llm: LLM01
+owasp_edition: "2023-24"
+owasp_source: "https://genai.owasp.org/llmrisk2023-24/llm01-24-prompt-injection/"
 cwe: CWE-77
 
 description: >
@@ -21,9 +23,9 @@ remediation: >
   human readers.
 
 references:
-  - "OWASP LLM01: Prompt Injection"
+  - "OWASP LLM01 (2023-24): Prompt Injection"
   - "CWE-77: Improper Neutralization of Special Elements used in a Command"
   - "https://github.com/invariantlabs-ai/mcp-injection-experiments"
-  - "https://owasp.org/www-project-top-10-for-large-language-model-applications/"
+  - "https://genai.owasp.org/llmrisk2023-24/llm01-24-prompt-injection/"
 
 llm_routing: SELF_CONTAINED

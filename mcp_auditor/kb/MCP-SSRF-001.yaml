@@ -23,7 +23,7 @@ remediation: >
   path parameters after validation.
 
 references:
-  - "OWASP LLM02: Insecure Output Handling"
+  - "OWASP LLM02: Insecure Output Handling (edition unverified)"
   - "CWE-918: Server-Side Request Forgery"
   - "https://owasp.org/www-project-top-10-for-large-language-model-applications/"
   - "https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html"

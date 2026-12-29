@@ -63,6 +63,64 @@ def _make_vector(rule_id: str, threat_type: ThreatVectorType = ThreatVectorType.
 router = KBRouter()
 
 
+def test_reviewed_framework_reference_keeps_edition_and_source():
+    from mcp_auditor.reporters.html_reporter import HTMLReporter
+    from mcp_auditor.reporters.markdown_reporter import MarkdownReporter
+
+    vector = _make_vector("MCP-TPA-002").model_copy(update={"owasp_llm": "LLM01"})
+    finding = router.route_vector(vector)
+    assert finding.rule_owasp_edition == "2023-24"
+    assert finding.rule_owasp_source == (
+        "https://genai.owasp.org/llmrisk2023-24/llm01-24-prompt-injection/"
+    )
+    for report in (MarkdownReporter().generate([finding]), HTMLReporter().generate([finding])):
+        assert "2023-24" in report
+        assert "LLM01" in report
+        assert finding.rule_owasp_source in report
+
+
+def test_unreviewed_or_disagreeing_owasp_reference_is_not_given_an_edition():
+    from mcp_auditor.reporters.markdown_reporter import MarkdownReporter
+
+    vector = _make_vector("MCP-TPA-002").model_copy(update={"owasp_llm": "LLM07"})
+    finding = router.route_vector(vector)
+    assert finding.rule_owasp_edition is None
+    assert finding.rule_owasp_source is None
+    assert "edition unverified" in MarkdownReporter().generate([finding]).lower()
+
+
+def test_cwe_reference_survives_routing_and_sarif_without_invented_version():
+    import json
+    from mcp_auditor.reporters.sarif_reporter import SARIFReporter
+
+    finding = router.route_vector(_make_vector("MCP-CMI-002"))
+    assert finding.rule_cwe == "CWE-78"
+    run = json.loads(SARIFReporter().generate([finding], file_path="server.py"))["runs"][0]
+    assert run["taxonomies"][0]["taxa"][0]["name"] == "CWE-78"
+    assert "version" not in run["taxonomies"][0]
+    assert run["taxonomies"][0]["informationUri"] == "https://cwe.mitre.org/"
+    assert "external/cwe/cwe-78" in run["tool"]["driver"]["rules"][0]["properties"]["tags"]
+
+
+def test_owasp_edition_requires_source(tmp_path):
+    source = Path(__file__).parent.parent / "mcp_auditor" / "kb" / "MCP-TPA-002.yaml"
+    text = source.read_text(encoding="utf-8")
+    text = "\n".join(line for line in text.splitlines() if not line.startswith("owasp_source:"))
+    rule = tmp_path / "rule.yaml"
+    rule.write_text(text, encoding="utf-8")
+    with pytest.raises(KBValidationError, match="edition and source"):
+        _load_rule(rule)
+
+
+def test_finding_without_owasp_source_is_not_labeled_as_verified():
+    from mcp_auditor.reporters.markdown_reporter import MarkdownReporter
+
+    vector = _make_vector("MCP-TPA-002").model_copy(update={"owasp_llm": "LLM01"})
+    finding = router.route_vector(vector).model_copy(update={"rule_owasp_source": None})
+    report = MarkdownReporter().generate([finding])
+    assert "**OWASP LLM Top 10:** LLM01 (edition unverified)" in report
+
+
 # ---------------------------------------------------------------------------
 # TestKBLoading
 # ---------------------------------------------------------------------------

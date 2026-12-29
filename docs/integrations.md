@@ -81,6 +81,27 @@ the explanations, remediation, references, and routing associated with rule
 IDs; it does **not** replace the built-in Python detection logic. Findings
 without a matching rule receive fallback metadata.
 
+#### Framework references
+
+Framework references provide context, not proof of a vulnerability or
+compliance. The `MCP-TPA-002` prompt-injection reference is identified as
+[OWASP LLM01, 2023–24](https://genai.owasp.org/llmrisk2023-24/llm01-24-prompt-injection/).
+Other existing OWASP references retain their identifiers but have unverified
+editions; a mismatch between extractor and rule identifiers also remains
+unverified. OWASP identifiers can mean different things in the
+[2025 edition](https://genai.owasp.org/llm-top-10/).
+
+Custom rules may supply both `owasp_edition` and `owasp_source`; provide neither
+when the provenance is unknown. CWE identifiers refer to weakness categories,
+not ATT&CK or ATLAS techniques. For example, shell command injection and
+unvalidated outbound requests can relate to
+[CWE-78](https://cwe.mitre.org/data/definitions/78.html) and
+[CWE-918](https://cwe.mitre.org/data/definitions/918.html), respectively;
+the scanner's pattern alone does not establish either weakness. Other rule
+associations have not been independently reviewed. SARIF includes
+[MITRE CWE](https://cwe.mitre.org/) references when available, but does not
+claim a CWE catalog version because the current mappings do not record one.
+
 The native AST and tool-description analyzers are currently constructed by
 `Analyzer`; they are not separately selectable or injectable through this API.
 Report formats and failure thresholds are selectable, but this is not a

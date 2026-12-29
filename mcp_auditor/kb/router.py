@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import List, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from mcp_auditor.extractors.threat_vector import Confidence, EnrichedFinding, ScanResult, ThreatVector
 
@@ -40,9 +40,8 @@ class KBRule(BaseModel):
     """
     Typed contract for a single KB YAML rule file.
 
-    Every field is required. A missing or invalid field raises a
-    ``KBValidationError`` that names the file and the field — not a
-    ``KeyError`` traceback.
+    Required and optional fields are validated on load. A missing or invalid
+    required field raises a ``KBValidationError`` naming the file and field.
 
     Fields
     ------
@@ -52,6 +51,7 @@ class KBRule(BaseModel):
     remediation : Actionable fix guidance.
     severity    : Base severity: LOW | MEDIUM | HIGH | CRITICAL.
     owasp_llm   : OWASP LLM Top-10 reference, e.g. "LLM02".
+    owasp_edition, owasp_source : Optional paired provenance for that reference.
     cwe         : CWE identifier, e.g. "CWE-918".  Used in SARIF output (P2-5).
     references  : List of external reference strings / URLs.
     llm_routing : Routing tier: SELF_CONTAINED | NEEDS_CONTEXT |
@@ -64,9 +64,17 @@ class KBRule(BaseModel):
     remediation: str
     severity: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
     owasp_llm: str
+    owasp_edition: Optional[str] = Field(default=None, min_length=1)
+    owasp_source: Optional[str] = Field(default=None, min_length=1)
     cwe: str
     references: List[str] = []
     llm_routing: Literal["SELF_CONTAINED", "NEEDS_CONTEXT", "NEEDS_ANALYSIS", "NEEDS_CHAIN"]
+
+    @model_validator(mode="after")
+    def validate_owasp_provenance(self) -> "KBRule":
+        if (self.owasp_edition is None) != (self.owasp_source is None):
+            raise ValueError("OWASP edition and source must be provided together")
+        return self
 
 
 class KBValidationError(ValueError):
@@ -180,6 +188,8 @@ class KBRouter:
             routing=base_routing,
             effective_routing=effective_routing,
             rule_cwe=rule.cwe,
+            rule_owasp_edition=rule.owasp_edition if vector.owasp_llm == rule.owasp_llm else None,
+            rule_owasp_source=rule.owasp_source if vector.owasp_llm == rule.owasp_llm else None,
         )
 
     @staticmethod

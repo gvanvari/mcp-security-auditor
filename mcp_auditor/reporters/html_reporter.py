@@ -107,8 +107,15 @@ class HTMLReporter:
             </div>"""
 
         owasp_badge = ""
-        if v.owasp_llm:
-            owasp_badge = f'<span class="badge owasp">OWASP {html.escape(v.owasp_llm)}</span>'
+        owasp_source = ""
+        owasp_reference = finding.owasp_reference
+        if owasp_reference:
+            owasp_badge = f'<span class="badge owasp">OWASP {html.escape(owasp_reference)}</span>'
+            if finding.rule_owasp_source:
+                owasp_source = (
+                    '<div class="section"><strong>OWASP source</strong>'
+                    f'<p><code>{html.escape(finding.rule_owasp_source)}</code></p></div>'
+                )
 
         suppressed_badge = ""
         suppressed_note = ""
@@ -142,6 +149,7 @@ class HTMLReporter:
       <div><strong>Routing</strong><br><code>{html.escape(finding.routing)}</code></div>
     </div>
     {suppressed_note}
+    {owasp_source}
     <div class="section">
       <strong>📝 Description</strong>
       <p>{html.escape(v.description)}</p>

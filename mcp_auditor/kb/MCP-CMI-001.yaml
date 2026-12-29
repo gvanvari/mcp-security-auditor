@@ -19,7 +19,7 @@ remediation: >
   genuinely required, validate and allowlist all input values before use.
 
 references:
-  - "OWASP LLM08: Excessive Agency"
+  - "OWASP LLM08: Excessive Agency (edition unverified)"
   - "CWE-78: Improper Neutralization of Special Elements used in an OS Command"
   - "https://docs.python.org/3/library/subprocess.html#security-considerations"
 

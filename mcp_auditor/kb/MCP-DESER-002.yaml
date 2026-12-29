@@ -18,7 +18,7 @@ remediation: >
   loader, library version, and origin of the input.
 
 references:
-  - "OWASP LLM08: Excessive Agency"
+  - "OWASP LLM08: Excessive Agency (edition unverified)"
   - "CWE-502: Deserialization of Untrusted Data"
   - "https://pyyaml.org/wiki/PyYAMLDocumentation"
 

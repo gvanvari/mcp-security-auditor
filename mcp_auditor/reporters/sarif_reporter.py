@@ -38,7 +38,6 @@ _SECURITY_SEVERITY = {
 # CWE taxonomy (P2-5) — referenced by rule `relationships` so GitHub Code
 # Scanning can group findings by CWE. Mirrors the shape CodeQL emits.
 _CWE_TAXONOMY_NAME = "CWE"
-_CWE_TAXONOMY_VERSION = "4.9"
 
 
 class SARIFReporter:
@@ -150,8 +149,8 @@ class SARIFReporter:
         return [
             {
                 "name": _CWE_TAXONOMY_NAME,
-                "version": _CWE_TAXONOMY_VERSION,
                 "organization": "MITRE",
+                "informationUri": "https://cwe.mitre.org/",
                 "shortDescription": {"text": "The MITRE Common Weakness Enumeration"},
                 "taxa": [{"id": n, "name": f"CWE-{n}"} for n in cwe_nums],
             }

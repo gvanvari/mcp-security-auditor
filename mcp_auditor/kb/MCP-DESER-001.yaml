@@ -21,7 +21,7 @@ remediation: >
   or comes from a location the attacker cannot influence.
 
 references:
-  - "OWASP LLM08: Excessive Agency"
+  - "OWASP LLM08: Excessive Agency (edition unverified)"
   - "CWE-502: Deserialization of Untrusted Data"
   - "https://docs.python.org/3/library/pickle.html#module-pickle"
 
