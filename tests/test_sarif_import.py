@@ -210,6 +210,22 @@ def test_import_file_errors_and_unsupported_format_fail_explicitly(tmp_path, mon
     assert "json" in unsupported.output.lower()
 
 
+def test_sarif_import_rejects_combined_human_report_output(tmp_path):
+    from click.testing import CliRunner
+    from mcp_auditor.analyzer import main
+
+    report = tmp_path / "report.sarif"
+    report.write_text(json.dumps(_report()), encoding="utf-8")
+    extra_output = tmp_path / "native.sarif"
+    output = CliRunner().invoke(
+        main, ["--import-sarif", str(report), "--format", "json",
+               "--sarif-output", str(extra_output)]
+    )
+    assert output.exit_code == 2
+    assert "--sarif-output" in output.output
+    assert not extra_output.exists()
+
+
 def test_clean_native_scan_does_not_hide_unverified_import(tmp_path):
     from click.testing import CliRunner
     from mcp_auditor.analyzer import main

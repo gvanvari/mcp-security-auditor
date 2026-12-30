@@ -413,6 +413,7 @@ def _apply_suppressions(
     default=None,
     help="Write output to file instead of stdout.",
 )
+@click.option("--sarif-output", type=click.Path(), default=None, hidden=True)
 @click.option(
     "--llm/--no-llm",
     default=False,
@@ -464,6 +465,7 @@ def main(
     file: Optional[str],
     output_format: str,
     output: Optional[str],
+    sarif_output: Optional[str],
     llm: bool,
     model: str,
     fail_on: str,
@@ -474,6 +476,11 @@ def main(
 ) -> None:
     """Audit an MCP server Python file for security threats."""
 
+    if sarif_output is not None:
+        if output_format not in ("markdown", "html") or write_baseline_flag:
+            raise click.UsageError("--sarif-output requires a Markdown or HTML report.")
+        if output is not None and Path(output).resolve() == Path(sarif_output).resolve():
+            raise click.UsageError("Human and SARIF output paths must differ.")
     if file is None and sarif_path is None:
         raise click.UsageError("Provide a source file or --import-sarif.")
     if sarif_path and output_format != "json":
@@ -549,13 +556,25 @@ def main(
     # SARIF log, an "empty" HTML/Markdown report) — always route through them
     # so --format is honored (in particular --format sarif) even when clean.
 
-    if output_format in ("markdown", "both"):
-        md = MarkdownReporter().generate(findings, file_path=file, scan_status=result.status)
-        _write_or_print(md, output if output_format == "markdown" else None)
+    if sarif_output is not None:
+        sarif = SARIFReporter().generate(
+            findings, file_path=file, scan_status=result.status, notifications=notifications
+        )
+        _write_or_print(sarif, sarif_output)
 
-    if output_format == "html":
-        report = HTMLReporter().generate(findings, file_path=file, scan_status=result.status)
-        _write_or_print(report, output)
+    try:
+        if output_format in ("markdown", "both"):
+            md = MarkdownReporter().generate(findings, file_path=file, scan_status=result.status)
+            _write_or_print(md, output if output_format == "markdown" else None)
+
+        if output_format == "html":
+            report = HTMLReporter().generate(findings, file_path=file, scan_status=result.status)
+            _write_or_print(report, output)
+    except (OSError, ValueError, RuntimeError) as exc:
+        if sarif_output is None:
+            raise
+        console.print(f"Human-readable report failed ({type(exc).__name__}).", style="red")
+        sys.exit(5 if result.status != "complete" else 4)
 
     if output_format == "json":
         json_result = result.model_copy(update={"findings": findings})

@@ -96,8 +96,9 @@ def _write_source(tmp_path: Path, extra_line: str | None = None, ignore_line: in
     "mode, expected_exit, suppressed",
     [("matching", 0, True), ("nonmatching", 1, False), ("baseline", 0, True)],
 )
+@pytest.mark.parametrize("action_format", ["none", "markdown"])
 def test_suppression_is_consistent_across_file_directory_and_action(
-    tmp_path, monkeypatch, mode, expected_exit, suppressed
+    tmp_path, monkeypatch, mode, expected_exit, suppressed, action_format
 ):
     from tests.test_github_action_script import _run_script
 
@@ -129,7 +130,7 @@ def test_suppression_is_consistent_across_file_directory_and_action(
     )
     action_code, action_outputs, action_log = _run_script(
         tmp_path, {
-            "INPUT_PATH": "package", "INPUT_FORMAT": "none", "INPUT_FAIL_ON": "high",
+            "INPUT_PATH": "package", "INPUT_FORMAT": action_format, "INPUT_FAIL_ON": "high",
             "INPUT_BASELINE": str(baseline) if mode == "baseline" else "",
         }
     )
@@ -146,6 +147,10 @@ def test_suppression_is_consistent_across_file_directory_and_action(
     assert bool(action_findings[0].get("suppressions")) is suppressed
     html = (tmp_path / "reports" / "server-report.html").read_text(encoding="utf-8")
     assert ("SUPPRESSED" in html) is suppressed
+    if action_format == "markdown":
+        reports = list(Path(action_outputs["report-path"]).glob("*.md"))
+        assert len(reports) == 1
+        assert ("SUPPRESSED" in reports[0].read_text(encoding="utf-8")) is suppressed
 
 
 def test_baseline_requires_exact_path_spelling(tmp_path, monkeypatch):

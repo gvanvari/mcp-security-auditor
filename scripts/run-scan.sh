@@ -116,9 +116,26 @@ for f in "${FILES[@]}"; do
   part="$WORK_DIR/part-$i.sarif"
   part_sarifs+=("$part")
 
-  mcp-auditor "$f" --format sarif -o "$part" --fail-on "$FAIL_ON" $LLM_FLAG \
-    --model "$MODEL" "${BASELINE_ARGS[@]+"${BASELINE_ARGS[@]}"}"
-  rc=$?
+  report_failed=0
+  if [[ "$OUTPUT_FORMAT" == "none" ]]; then
+    mcp-auditor "$f" --format sarif -o "$part" --fail-on "$FAIL_ON" $LLM_FLAG \
+      --model "$MODEL" "${BASELINE_ARGS[@]+"${BASELINE_ARGS[@]}"}"
+    rc=$?
+  else
+    stem="$(echo "$f" | tr '/' '__')"
+    ext="md"
+    [[ "$OUTPUT_FORMAT" == "html" ]] && ext="html"
+    report="$WORK_DIR/report-$i.$ext"
+    temp_reports+=("$report")
+    destination="$REPORT_DIR/${stem}.${ext}"
+    mcp-auditor "$f" --format "$OUTPUT_FORMAT" -o "$report" --sarif-output "$part" \
+      --fail-on "$FAIL_ON" $LLM_FLAG --model "$MODEL" "${BASELINE_ARGS[@]+"${BASELINE_ARGS[@]}"}"
+    rc=$?
+    case "$rc" in
+      4) report_failed=1; rc=0 ;;
+      5) report_failed=1; rc=3 ;;
+    esac
+  fi
   case "$rc" in
     0) ;;
     1) [[ $EXIT_CODE -eq 0 ]] && EXIT_CODE=1 ;;
@@ -132,28 +149,12 @@ for f in "${FILES[@]}"; do
   part_args+=("$part" "$rc" "$f")
 
   if [[ "$OUTPUT_FORMAT" != "none" ]]; then
-    stem="$(echo "$f" | tr '/' '__')"
-    ext="md"
-    [[ "$OUTPUT_FORMAT" == "html" ]] && ext="html"
-    report="$WORK_DIR/report-$i.$ext"
-    temp_reports+=("$report")
-    destination="$REPORT_DIR/${stem}.${ext}"
-    mcp-auditor "$f" --format "$OUTPUT_FORMAT" -o "$report" \
-      --fail-on none $LLM_FLAG --model "$MODEL" "${BASELINE_ARGS[@]+"${BASELINE_ARGS[@]}"}" >/dev/null
-    report_rc=$?
-    report_generated=0
-    [[ -s "$report" ]] && report_generated=1
-    if [[ $report_rc -ne 0 && $report_rc -ne 3 ]] || [[ $report_generated -eq 0 ]]; then
-      echo "::error::Human-readable report failed for '$f' (exit $report_rc)." >&2
+    if [[ $report_failed -ne 0 ]] || [[ ! -s "$report" ]]; then
+      echo "::error::Human-readable report failed for '$f'." >&2
       REPORT_ERROR=1
     elif [[ -d "$destination" ]] || ! mv -f "$report" "$destination"; then
       echo "::error::Could not publish human-readable report for '$f'." >&2
       REPORT_ERROR=1
-    fi
-    if { [[ $rc -eq 3 ]] && [[ $report_rc -eq 0 ]] && [[ $report_generated -eq 1 ]]; } || \
-       { [[ $rc -ne 3 ]] && [[ $report_rc -eq 3 ]]; }; then
-      echo "::error::Scan status changed between SARIF and report generation for '$f'." >&2
-      SCAN_ERROR=1
     fi
   fi
 done
