@@ -21,7 +21,10 @@ from pydantic import BaseModel, Field
 from rich.console import Console
 
 from mcp_auditor.kb.router import KBRouter
-from mcp_auditor.extractors.ast_extractor import ASTExtractor
+from mcp_auditor.extractors.ast_extractor import ASTExtractor, _MAX_FILE_SIZE_BYTES
+from mcp_auditor.extractors.entry_points import EntryPointExtractor, ToolEntryPoint
+from mcp_auditor.importers.sarif import SARIFImportError, import_sarif_file
+from mcp_auditor.importers.tool_context import attach_tool_context
 from mcp_auditor.extractors.threat_vector import EnrichedFinding, ScanResult, ThreatVector
 from mcp_auditor.extractors.tool_description_analyzer import ToolDescriptionAnalyzer
 from mcp_auditor.reasoner.llm_provider import (
@@ -33,6 +36,7 @@ from mcp_auditor.reasoner.llm_provider import (
 from mcp_auditor.reporters.markdown_reporter import MarkdownReporter
 from mcp_auditor.reporters.sarif_reporter import SARIFReporter
 from mcp_auditor.reporters.html_reporter import HTMLReporter
+from mcp_auditor.reporters.json_reporter import JSONReporter
 from mcp_auditor.reporters.comparison_reporter import ComparisonReporter
 from mcp_auditor.reporters.metrics_reporter import MetricsReporter
 from mcp_auditor.reporters.attack_surface_reporter import AttackSurfaceReporter
@@ -64,6 +68,7 @@ class ScanEnvelope(BaseModel):
     status: Literal["complete", "partial", "failed", "skipped", "unsupported"]
     analyses: List[AnalysisResult]
     findings: List[EnrichedFinding]
+    entry_points: List[ToolEntryPoint] = Field(default_factory=list)
 
 
 class IncompleteScanError(RuntimeError):
@@ -84,7 +89,9 @@ def _aggregate_status(
         return "partial"
     if required and all(analysis.status == "skipped" for analysis in required):
         return "skipped"
-    if required and all(analysis.status == "unsupported" for analysis in required):
+    if required and any(analysis.status == "unsupported" for analysis in required) and all(
+        analysis.status in ("skipped", "unsupported") for analysis in required
+    ):
         return "unsupported"
     return "failed"
 
@@ -128,6 +135,8 @@ class Analyzer:
         file_path: str,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        *,
+        components: Optional[set[str]] = None,
     ) -> List[EnrichedFinding]:
         """
         Run the full pipeline, raising if required analysis is incomplete.
@@ -135,7 +144,7 @@ class Analyzer:
         Returns list[EnrichedFinding] sorted CRITICAL → LOW.
         LLM phase is skipped unless a provider or api_key is supplied.
         """
-        result = self.scan(file_path, api_key=api_key, model=model)
+        result = self.scan(file_path, api_key=api_key, model=model, components=components)
         if result.status != "complete":
             raise IncompleteScanError(result)
         return result.findings
@@ -145,6 +154,8 @@ class Analyzer:
         file_path: str,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        *,
+        components: Optional[set[str]] = None,
     ) -> ScanEnvelope:
         """Run the pipeline and return findings with per-analysis status."""
         if self._provider is not None and (api_key is not None or model is not None):
@@ -167,37 +178,73 @@ class Analyzer:
                     parse_warning=f"Could not read source file ({type(exc).__name__}).",
                 )
 
-        ast_result = extract(self._ast_extractor)
-        desc_result = extract(self._desc_analyzer)
+        selected = {"ast", "tool_descriptions"} if components is None else set(components)
+        results = []
         statuses: dict[str, Literal["complete", "partial", "failed"]] = {
             "ok": "complete",
             "partial": "partial",
             "failed": "failed",
         }
-        analyses = [
-            AnalysisResult(
-                id=analysis_id,
-                status=statuses[result.parse_status],
-                required=True,
-                messages=[result.parse_warning] if result.parse_warning else [],
-            )
-            for analysis_id, result in (
-                ("ast", ast_result),
-                ("tool_descriptions", desc_result),
-            )
-        ]
+        analyses = []
+        for analysis_id, extractor in (
+            ("ast", self._ast_extractor),
+            ("tool_descriptions", self._desc_analyzer),
+        ):
+            if analysis_id in selected:
+                result = extract(extractor)
+                results.append(result)
+                analyses.append(AnalysisResult(
+                    id=analysis_id,
+                    status=statuses[result.parse_status],
+                    required=True,
+                    messages=[result.parse_warning] if result.parse_warning else [],
+                ))
+            else:
+                analyses.append(AnalysisResult(
+                    id=analysis_id, status="skipped", required=True,
+                    messages=["Analysis was not selected."],
+                ))
+
+        entry_points: List[ToolEntryPoint] = []
+        if "metadata" in selected:
+            metadata_error = None
+            try:
+                if Path(file_path).stat().st_size > _MAX_FILE_SIZE_BYTES:
+                    metadata_error = "Source file exceeds the scan size limit."
+                else:
+                    entry_points = EntryPointExtractor().extract(file_path, strict=True)
+            except SyntaxError:
+                metadata_error = "Could not parse source file (SyntaxError)."
+            except UnicodeError:
+                metadata_error = "Could not decode source file as UTF-8."
+            except OSError as exc:
+                metadata_error = f"Could not read source file ({type(exc).__name__})."
+            if metadata_error:
+                analyses.append(AnalysisResult(
+                    id="metadata", status="failed", required=True,
+                    messages=[metadata_error],
+                ))
+            else:
+                analyses.append(AnalysisResult(id="metadata", status="complete", required=True))
+        for component in sorted(selected - {"ast", "tool_descriptions", "metadata"}):
+            analyses.append(AnalysisResult(
+                id=component, status="unsupported", required=True,
+                messages=["Unknown analysis component."],
+            ))
 
         # P3-1: the two extractors can independently flag the same sink
         # (e.g. a docstring-level pattern that also matches an AST rule at
         # the same line) — dedup by (location, rule_id) before routing so
         # the same finding never appears twice in a report.
-        combined_vectors = _dedup_vectors(ast_result.findings + desc_result.findings)
+        combined_vectors = _dedup_vectors(
+            [finding for result in results for finding in result.findings]
+        )
 
         # Build a merged ScanResult for the router
         merged = ScanResult(
             file_path=file_path,
             findings=combined_vectors,
-            parse_status=ast_result.parse_status,
+            parse_status=results[0].parse_status if results else "failed",
         )
 
         # Phase 2 — KB routing
@@ -205,7 +252,9 @@ class Analyzer:
 
         # Phase 3 — LLM reasoning (optional)
         llm_requested = self._provider is not None or api_key is not None
-        if llm_requested and _aggregate_status(analyses, has_findings=bool(enriched)) != "failed":
+        if llm_requested and (
+            enriched or any(result.parse_status != "failed" for result in results)
+        ):
             eligible = [f for f in enriched if f.effective_routing in LLMProvider._NEEDS_LLM]
             try:
                 provider = self._provider
@@ -258,7 +307,7 @@ class Analyzer:
                     id="llm",
                     status="skipped",
                     required=True,
-                    messages=["LLM enrichment was not run because extraction failed."],
+                    messages=["LLM enrichment was not run because security analysis did not complete."],
                 )
             )
         else:
@@ -280,6 +329,7 @@ class Analyzer:
             status=_aggregate_status(analyses, has_findings=bool(enriched)),
             analyses=analyses,
             findings=enriched,
+            entry_points=entry_points,
         )
 
 
@@ -319,12 +369,39 @@ def _scan_notifications(result: ScanEnvelope) -> List[str]:
     return messages
 
 
+def _load_requested_baseline(baseline_path: Optional[str]) -> Optional[set[str]]:
+    if not baseline_path:
+        return None
+    if not Path(baseline_path).exists():
+        console.print(f"[yellow]Baseline file not found:[/yellow] {baseline_path} (treating as empty)")
+    return load_baseline(baseline_path)
+
+
+def _apply_suppressions(
+    findings: List[EnrichedFinding],
+    file_path: str,
+    scan_status: str,
+    baseline: Optional[set[str]],
+) -> tuple[List[EnrichedFinding], List[str]]:
+    messages = []
+    if findings:
+        try:
+            findings = apply_inline_ignores(findings, file_path)
+        except UnicodeError:
+            if scan_status == "complete":
+                raise
+            messages.append("Could not read inline ignores as UTF-8; findings remain unsuppressed.")
+    if baseline is not None:
+        findings = apply_baseline(findings, file_path, baseline)
+    return findings, messages
+
+
 @click.command()
-@click.argument("file", type=click.Path(exists=True))
+@click.argument("file", type=click.Path(exists=True), required=False)
 @click.option(
     "--format",
     "output_format",
-    type=click.Choice(["markdown", "sarif", "html", "both"], case_sensitive=False),
+    type=click.Choice(["markdown", "sarif", "html", "json", "both"], case_sensitive=False),
     default="markdown",
     show_default=True,
     help="Output format.",
@@ -336,6 +413,7 @@ def _scan_notifications(result: ScanEnvelope) -> List[str]:
     default=None,
     help="Write output to file instead of stdout.",
 )
+@click.option("--sarif-output", type=click.Path(), default=None, hidden=True)
 @click.option(
     "--llm/--no-llm",
     default=False,
@@ -370,17 +448,65 @@ def _scan_notifications(result: ScanEnvelope) -> List[str]:
     default=False,
     help="Write current findings to the baseline file (see --baseline) instead of reporting, then exit.",
 )
+@click.option(
+    "--import-sarif",
+    "sarif_path",
+    type=click.Path(),
+    default=None,
+    help="Import a supported pre-generated SARIF report (JSON output only).",
+)
+@click.option(
+    "--mcp-context-root",
+    type=click.Path(exists=True, file_okay=False),
+    default=None,
+    help="Associate imported source locations with candidate tools under this root.",
+)
 def main(
-    file: str,
+    file: Optional[str],
     output_format: str,
     output: Optional[str],
+    sarif_output: Optional[str],
     llm: bool,
     model: str,
     fail_on: str,
     baseline_path: Optional[str],
     write_baseline_flag: bool,
+    sarif_path: Optional[str],
+    mcp_context_root: Optional[str],
 ) -> None:
     """Audit an MCP server Python file for security threats."""
+
+    if sarif_output is not None:
+        if output_format not in ("markdown", "html") or write_baseline_flag:
+            raise click.UsageError("--sarif-output requires a Markdown or HTML report.")
+        if output is not None and Path(output).resolve() == Path(sarif_output).resolve():
+            raise click.UsageError("Human and SARIF output paths must differ.")
+    if file is None and sarif_path is None:
+        raise click.UsageError("Provide a source file or --import-sarif.")
+    if sarif_path and output_format != "json":
+        raise click.UsageError("--import-sarif requires --format json.")
+    if mcp_context_root is not None and not sarif_path:
+        raise click.UsageError("--mcp-context-root requires --import-sarif.")
+    if sarif_path and write_baseline_flag:
+        raise click.UsageError("Cannot write a baseline while importing unverified results.")
+    if file is None and (llm or baseline_path):
+        raise click.UsageError("--llm and --baseline require a native source file.")
+
+    imported = None
+    if sarif_path:
+        try:
+            imported = import_sarif_file(sarif_path)
+        except SARIFImportError as exc:
+            raise click.ClickException(str(exc)) from exc
+        if mcp_context_root is not None:
+            imported = attach_tool_context(imported, mcp_context_root)
+        console.print("Imported scan completion is unverified.", style="yellow")
+    if file is None:
+        if imported is None:
+            raise click.UsageError("Provide a source file or --import-sarif.")
+        report = JSONReporter().generate_combined(None, [imported])
+        _write_or_print(report, output)
+        sys.exit(3)
 
     api_key: Optional[str] = None
     if llm:
@@ -395,16 +521,11 @@ def main(
     for notification in notifications:
         console.print(notification, style="yellow", markup=False)
 
-    # Suppression (P2-2) — inline ignore comments always apply; baseline is opt-in.
-    if findings:
-        try:
-            findings = apply_inline_ignores(findings, file)
-        except UnicodeError:
-            if result.status == "complete":
-                raise
-            message = "Could not read inline ignores as UTF-8; findings remain unsuppressed."
-            notifications.append(message)
-            console.print(message, style="yellow", markup=False)
+    baseline = _load_requested_baseline(baseline_path if not write_baseline_flag else None)
+    findings, suppression_messages = _apply_suppressions(findings, file, result.status, baseline)
+    notifications.extend(suppression_messages)
+    for message in suppression_messages:
+        console.print(message, style="yellow", markup=False)
 
     effective_baseline_path = baseline_path or DEFAULT_BASELINE_PATH
 
@@ -418,16 +539,15 @@ def main(
     if write_baseline_flag:
         console.print("Baseline not written: scan is incomplete.", style="yellow")
 
-    if baseline_path and not write_baseline_flag:
-        if not Path(baseline_path).exists():
-            console.print(f"[yellow]Baseline file not found:[/yellow] {baseline_path} (treating as empty)")
-        findings = apply_baseline(findings, file, load_baseline(baseline_path))
-
     if not findings and result.status == "complete":
-        console.print("[green]No findings detected.[/green]")
+        if imported is not None:
+            console.print("No native findings detected.")
+        else:
+            console.print("[green]No findings detected.[/green]")
     elif findings:
         suppressed_count = sum(1 for f in findings if f.suppressed)
-        summary = f"Found [bold red]{len(findings)}[/bold red] finding(s)"
+        category = "native " if imported is not None else ""
+        summary = f"Found [bold red]{len(findings)}[/bold red] {category}finding(s)"
         if suppressed_count:
             summary += f", [dim]{suppressed_count} suppressed[/dim]"
         console.print(summary + ".")
@@ -436,12 +556,32 @@ def main(
     # SARIF log, an "empty" HTML/Markdown report) — always route through them
     # so --format is honored (in particular --format sarif) even when clean.
 
-    if output_format in ("markdown", "both"):
-        md = MarkdownReporter().generate(findings, file_path=file, scan_status=result.status)
-        _write_or_print(md, output if output_format == "markdown" else None)
+    if sarif_output is not None:
+        sarif = SARIFReporter().generate(
+            findings, file_path=file, scan_status=result.status, notifications=notifications
+        )
+        _write_or_print(sarif, sarif_output)
 
-    if output_format == "html":
-        report = HTMLReporter().generate(findings, file_path=file, scan_status=result.status)
+    try:
+        if output_format in ("markdown", "both"):
+            md = MarkdownReporter().generate(findings, file_path=file, scan_status=result.status)
+            _write_or_print(md, output if output_format == "markdown" else None)
+
+        if output_format == "html":
+            report = HTMLReporter().generate(findings, file_path=file, scan_status=result.status)
+            _write_or_print(report, output)
+    except (OSError, ValueError, RuntimeError) as exc:
+        if sarif_output is None:
+            raise
+        console.print(f"Human-readable report failed ({type(exc).__name__}).", style="red")
+        sys.exit(5 if result.status != "complete" else 4)
+
+    if output_format == "json":
+        json_result = result.model_copy(update={"findings": findings})
+        report = (
+            JSONReporter().generate_combined(json_result, [imported])
+            if imported else JSONReporter().generate(json_result)
+        )
         _write_or_print(report, output)
 
     if output_format in ("sarif", "both"):
@@ -457,7 +597,7 @@ def main(
     # P2-2) meets or exceeds --fail-on (P2-3, default HIGH — unchanged from
     # prior hardcoded behavior). constant-reachability findings and suppressed
     # findings (inline ignore or baseline) are reported but never fail CI.
-    if result.status != "complete":
+    if result.status != "complete" or imported is not None:
         sys.exit(3)
     if _exceeds_threshold(findings, fail_on):
         sys.exit(1)
@@ -510,12 +650,20 @@ _EXCLUDED_DIRS_SET: frozenset[str] = frozenset({
     show_default=True,
     help="Minimum severity (across all scanned files) that causes a non-zero exit code. 'none' disables the finding gate.",
 )
+@click.option(
+    "--baseline",
+    "baseline_path",
+    type=click.Path(),
+    default=None,
+    help="Path to a baseline file of accepted findings.",
+)
 def scan_all(
     directory: str,
     output_dir: str,
     llm: bool,
     model: str,
     fail_on: str,
+    baseline_path: Optional[str],
 ) -> None:
     """Scan all .py files in DIRECTORY (recursively) and produce individual + comparison reports.
 
@@ -568,6 +716,7 @@ def scan_all(
 
     analyzer = Analyzer()
     html_reporter = HTMLReporter()
+    baseline = _load_requested_baseline(baseline_path)
     all_results: dict = {}
     file_analyses: List[AnalysisResult] = []
     if discovery_errors:
@@ -580,8 +729,11 @@ def scan_all(
         # Use relative path as key so subdirectory files are distinguishable
         result_key = str(rel)
         console.print(f"  Scanning [bold]{rel}[/bold]...", style="blue")
-        result = analyzer.scan(str(py_file), api_key=api_key, model=model)
-        findings = result.findings
+        scan_path = os.path.join(directory, str(rel))
+        result = analyzer.scan(scan_path, api_key=api_key, model=model)
+        findings, suppression_messages = _apply_suppressions(
+            result.findings, scan_path, result.status, baseline
+        )
         all_results[result_key] = findings
         file_analyses.append(
             AnalysisResult(id=result_key, status=result.status, required=True)
@@ -589,13 +741,15 @@ def scan_all(
         if result.status != "complete":
             for notification in _scan_notifications(result):
                 console.print(f"  {rel}: {notification}", style="yellow", markup=False)
+        for message in suppression_messages:
+            console.print(f"  {rel}: {message}", style="yellow", markup=False)
 
         # Individual HTML report — mirror subdir structure under output_dir
         report_stem = str(rel).replace("/", "__").replace("\\", "__").replace(".py", "")
         report_path = out / f"{report_stem}-report.html"
         report_path.write_text(
             html_reporter.generate(
-                findings, file_path=str(py_file), scan_status=result.status
+                findings, file_path=scan_path, scan_status=result.status
             ),
             encoding="utf-8",
         )

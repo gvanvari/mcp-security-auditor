@@ -90,6 +90,36 @@ def _run_script(cwd: Path, env_overrides: dict) -> tuple[int, dict, str]:
 
 
 class TestRunScanScript:
+    @pytest.mark.parametrize("output_format, extension", [("markdown", "md"), ("html", "html")])
+    def test_human_and_sarif_reports_scan_each_file_once(self, tmp_path, output_format, extension):
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        (pkg / "a.py").write_text(_CLEAN_SOURCE, encoding="utf-8")
+        (pkg / "b.py").write_text(_VULNERABLE_SOURCE, encoding="utf-8")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        calls = tmp_path / "calls.txt"
+        real_scanner = shutil.which("mcp-auditor")
+        assert real_scanner is not None
+        scanner = bin_dir / "mcp-auditor"
+        scanner.write_text(
+            "#!/bin/bash\n"
+            f"echo scan >> {shlex.quote(str(calls))}\n"
+            f"exec {shlex.quote(real_scanner)} \"$@\"\n",
+            encoding="utf-8",
+        )
+        scanner.chmod(0o755)
+        rc, outputs, log = _run_script(
+            tmp_path, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "INPUT_PATH": str(pkg), "INPUT_FORMAT": output_format, "INPUT_FAIL_ON": "none",
+            }
+        )
+        assert rc == 0, log
+        assert calls.read_text(encoding="utf-8").splitlines() == ["scan", "scan"]
+        assert outputs["sarif-path"] and outputs["report-path"]
+        assert len(list(Path(outputs["report-path"]).glob(f"*.{extension}"))) == 2
+
     def test_missing_llm_key_retains_findings_and_incomplete_status(self, tmp_path):
         server = tmp_path / "server.py"
         server.write_text(_VULNERABLE_SOURCE, encoding="utf-8")
@@ -273,9 +303,14 @@ class TestRunScanScript:
         assert real_scanner is not None
         scanner.write_text(
             "#!/bin/bash\n"
-            f"if [[ \"$3\" == 'sarif' ]]; then exec {shlex.quote(real_scanner)} \"$@\"; fi\n"
-            + ("echo 'report generation failed' >&2\nexit 7\n"
-               if report_result == "nonzero" else "exit 0\n"),
+            f"{shlex.quote(real_scanner)} \"$@\"\n"
+            "rc=$?\n"
+            "rm -f -- \"$5\"\n"
+            + (
+                "echo 'report generation failed' >&2\n"
+                "if [[ $rc -eq 3 ]]; then exit 5; else exit 4; fi\n"
+                if report_result == "nonzero" else "exit \"$rc\"\n"
+            ),
             encoding="utf-8",
         )
         scanner.chmod(0o755)
@@ -368,7 +403,7 @@ class TestRunScanScript:
         assert any("a.py" in message for message in messages)
         assert any("b.py" in message for message in messages)
 
-    def test_inconsistent_report_status_is_an_error(self, tmp_path):
+    def test_combined_scan_status_must_match_sarif(self, tmp_path):
         server = tmp_path / "server.py"
         server.write_text(_CLEAN_SOURCE, encoding="utf-8")
         bin_dir = tmp_path / "bin"
@@ -378,8 +413,7 @@ class TestRunScanScript:
         scanner = bin_dir / "mcp-auditor"
         scanner.write_text(
             "#!/bin/bash\n"
-            f"if [[ \"$3\" == 'sarif' ]]; then exec {shlex.quote(real_scanner)} \"$@\"; fi\n"
-            "printf 'incomplete report' > \"$5\"\n"
+            f"{shlex.quote(real_scanner)} \"$@\"\n"
             "exit 3\n",
             encoding="utf-8",
         )
@@ -398,7 +432,7 @@ class TestRunScanScript:
         assert rc == 1, log
         assert outputs["scan-status"] == "error"
         assert not outputs["sarif-path"]
-        assert "status changed" in log.lower()
+        assert "disagrees" in log.lower()
 
     def test_merge_write_failure_does_not_advertise_sarif(self, tmp_path):
         server = tmp_path / "server.py"

@@ -100,9 +100,6 @@ class MarkdownReporter:
             lines.append(f"**Suppressed:** `{finding.suppression_reason}` — excluded from CI failure  ")
         lines += [
             "",
-            "**Evidence:**",
-            f"```\n{v.evidence}\n```",
-            "",
             f"**Description:** {v.description}",
             "",
         ]
