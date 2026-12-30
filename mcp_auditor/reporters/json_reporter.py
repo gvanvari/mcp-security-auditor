@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
 
+from mcp_auditor.importers.sarif import ImportedScan
 from mcp_auditor.suppression import compute_fingerprint
 
 if TYPE_CHECKING:
@@ -72,6 +73,13 @@ class JSONScanReport(BaseModel):
     findings: list[JSONFinding]
 
 
+class JSONCombinedReport(BaseModel):
+    schema_version: Literal["1.0"]
+    status: Literal["unverified", "partial"]
+    native_scan: JSONScanReport | None
+    imports: list[ImportedScan]
+
+
 def _line_number(location: str, file_path: str) -> int | None:
     if location.startswith(f"{file_path}:"):
         suffix = location[len(file_path) + 1:]
@@ -82,6 +90,20 @@ def _line_number(location: str, file_path: str) -> int | None:
 
 
 class JSONReporter:
+    def generate_combined(
+        self, result: ScanEnvelope | None, imports: list[ImportedScan]
+    ) -> str:
+        if not imports:
+            raise ValueError("At least one imported report is required.")
+        native = JSONScanReport.model_validate_json(self.generate(result)) if result else None
+        combined = JSONCombinedReport(
+            schema_version="1.0",
+            status="partial" if result is not None and result.status != "complete" else "unverified",
+            native_scan=native,
+            imports=imports,
+        )
+        return combined.model_dump_json(indent=2)
+
     def generate(self, result: ScanEnvelope, *, revision: str | None = None) -> str:
         try:
             tool_version = version("mcp-security-auditor")

@@ -143,3 +143,121 @@ def test_extreme_json_numbers_are_explicitly_rejected(number):
     content = json.dumps(_report())[:-1] + ',"extra":' + number + "}"
     with pytest.raises(SARIFImportError):
         parse_sarif(content)
+
+
+def test_import_file_without_native_analysis(tmp_path):
+    from click.testing import CliRunner
+    from mcp_auditor.analyzer import main
+    from mcp_auditor.importers.sarif import import_sarif_file
+
+    source = tmp_path / "report.sarif"
+    source.write_text(json.dumps(_report()), encoding="utf-8")
+    assert import_sarif_file(str(source)).producer.name == "example-scanner"
+
+    with patch("mcp_auditor.analyzer.Analyzer") as native:
+        output = CliRunner().invoke(main, ["--import-sarif", str(source), "--format", "json"])
+
+    native.assert_not_called()
+    assert output.exit_code == 3, (output.output, output.exception)
+    report = json.loads(output.stdout)
+    assert report["status"] == "unverified"
+    assert report["native_scan"] is None
+    assert report["imports"][0]["producer"]["name"] == "example-scanner"
+    assert report["imports"][0]["findings"][0]["original_level"] == "warning"
+
+
+def test_import_and_native_findings_at_same_location_remain_separate(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    from mcp_auditor.analyzer import main
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "server.py").write_text("import os\nos.system('echo hi')\n", encoding="utf-8")
+    data = _report()
+    physical = data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    physical["artifactLocation"]["uri"] = "server.py"
+    physical["region"]["startLine"] = 2
+    (tmp_path / "report.sarif").write_text(json.dumps(data), encoding="utf-8")
+    output = CliRunner().invoke(
+        main, ["server.py", "--import-sarif", "report.sarif", "--format", "json"]
+    )
+    assert output.exit_code == 3, (output.output, output.exception)
+    report = json.loads(output.stdout)
+    assert report["native_scan"]["findings"][0]["location"]["line"] == 2
+    external = report["imports"][0]["findings"][0]
+    assert external["location"] == {"uri": "server.py", "line": 2}
+    assert external["suppressed"] is False
+
+
+def test_import_file_errors_and_unsupported_format_fail_explicitly(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    from mcp_auditor.analyzer import main
+    from mcp_auditor.importers import sarif
+
+    report = tmp_path / "report.sarif"
+    report.write_text("{", encoding="utf-8")
+    with pytest.raises(sarif.SARIFImportError):
+        sarif.import_sarif_file(str(report))
+    malformed = CliRunner().invoke(main, ["--import-sarif", str(report), "--format", "json"])
+    assert malformed.exit_code != 0
+    assert "invalid" in malformed.output.lower()
+
+    report.write_text(json.dumps(_report()), encoding="utf-8")
+    monkeypatch.setattr(sarif, "MAX_SARIF_BYTES", 16)
+    with pytest.raises(sarif.SARIFImportError, match="size"):
+        sarif.import_sarif_file(str(report))
+    unsupported = CliRunner().invoke(main, ["--import-sarif", str(report), "--format", "markdown"])
+    assert unsupported.exit_code != 0
+    assert "json" in unsupported.output.lower()
+
+
+def test_clean_native_scan_does_not_hide_unverified_import(tmp_path):
+    from click.testing import CliRunner
+    from mcp_auditor.analyzer import main
+
+    source = tmp_path / "clean.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+    report = tmp_path / "report.sarif"
+    report.write_text(json.dumps(_report()), encoding="utf-8")
+    output = CliRunner().invoke(
+        main, [str(source), "--import-sarif", str(report), "--format", "json"]
+    )
+    assert output.exit_code == 3
+    assert "unverified" in output.stderr.lower()
+    assert "No findings detected." not in output.stderr
+
+
+def test_import_with_failed_native_scan_reports_both_sources(tmp_path):
+    from click.testing import CliRunner
+    from mcp_auditor.analyzer import main
+
+    source = tmp_path / "invalid.py"
+    source.write_text("def broken(:\n", encoding="utf-8")
+    report = tmp_path / "report.sarif"
+    report.write_text(json.dumps(_report()), encoding="utf-8")
+    output = CliRunner().invoke(
+        main, [str(source), "--import-sarif", str(report), "--format", "json"]
+    )
+    assert output.exit_code == 3
+    combined = json.loads(output.stdout)
+    assert combined["status"] == "partial"
+    assert combined["native_scan"]["status"] == "failed"
+    assert combined["imports"][0]["findings"]
+
+
+def test_unverified_import_cannot_write_baseline(tmp_path):
+    from click.testing import CliRunner
+    from mcp_auditor.analyzer import main
+
+    source = tmp_path / "clean.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+    report = tmp_path / "report.sarif"
+    report.write_text(json.dumps(_report()), encoding="utf-8")
+    baseline = tmp_path / "baseline.json"
+    output = CliRunner().invoke(
+        main, [
+            str(source), "--import-sarif", str(report), "--format", "json",
+            "--write-baseline", "--baseline", str(baseline),
+        ]
+    )
+    assert output.exit_code != 0
+    assert not baseline.exists()

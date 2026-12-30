@@ -65,8 +65,27 @@ from mcp_auditor.importers.sarif import parse_sarif
 external = parse_sarif(sarif_text)
 ```
 
-This is a parser only; it does not yet read report files or incorporate
-external findings into native scan reports. It accepts UTF-8 JSON up to 5 MiB,
+Python callers may instead use `import_sarif_file(path)` from the same module
+to read one report, or combine a native `Analyzer.scan()` result and imported
+results with `JSONReporter().generate_combined(native_result, [external])`.
+Pass `None` for the native result to import without scanning source code.
+
+The CLI can import alone or alongside a native scan:
+
+```bash
+mcp-auditor --import-sarif external.sarif --format json -o imported.json
+mcp-auditor server.py --import-sarif external.sarif --format json -o combined.json
+```
+
+Import mode requires JSON output and cannot write a baseline. Its JSON wrapper
+contains `schema_version`, overall `status`, an optional `native_scan` in the
+native JSON format, and an `imports` array. Findings stay separated by source;
+producer suppressions are not applied as local policy. Imported completion
+remains unverified, so the CLI exits `3` even if the native scan completes and
+the producer claims success. A failed native scan is retained in the wrapper.
+Import mode does not execute external scanners or read referenced locations.
+
+The parser accepts UTF-8 JSON up to 5 MiB,
 SARIF version `2.1.0`, exactly one run and at most one invocation. A run must
 identify its tool driver by name. Results must have `ruleId` and `message.text`;
 their level, one physical location, and producer suppressions are optional.
@@ -88,7 +107,9 @@ but do not suppress findings locally.
 The versioned `ImportedScan` result has status `unverified` even if the
 producer claims success. Its original levels are preserved without guessing a
 normalized severity. A valid document alone does not establish that the
-external scan completed or covered the intended sources.
+external scan completed or covered the intended sources. Imported messages,
+producer metadata and paths can contain sensitive information; review JSON
+before sharing it.
 
 ### Reasoning providers
 

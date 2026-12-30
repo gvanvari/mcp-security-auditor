@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
@@ -232,3 +233,19 @@ def parse_sarif(content: str) -> ImportedScan:
         notifications=notifications,
         findings=[_finding(result) for result in _array(run.get("results", []), "results")],
     )
+
+
+def import_sarif_file(path: str) -> ImportedScan:
+    """Read one bounded report; referenced locations are never opened."""
+    try:
+        with Path(path).open("rb") as stream:
+            content = stream.read(MAX_SARIF_BYTES + 1)
+    except OSError as exc:
+        raise SARIFImportError(f"Could not read SARIF file ({type(exc).__name__}).") from exc
+    if len(content) > MAX_SARIF_BYTES:
+        raise SARIFImportError("SARIF input exceeds the size limit.")
+    try:
+        text = content.decode("utf-8")
+    except UnicodeError as exc:
+        raise SARIFImportError("SARIF input must be valid UTF-8.") from exc
+    return parse_sarif(text)
