@@ -39,7 +39,7 @@ that a scan is safe or a finding exploitable from these scores.
 synthetic tool-poisoning example from the
 [invariantlabs-ai/mcp-injection-experiments](https://github.com/invariantlabs-ai/mcp-injection-experiments)
 benchmark. A [historical Markdown report](../eval/results/corpus/direct-poisoning-report.md)
-shows the report format; its finding counts may not reflect the current
+shows an earlier report format; its finding counts may not reflect the current
 scanner. Generate a fresh report using the [usage guide](usage.md).
 
 ## Historical real-world examples
