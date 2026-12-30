@@ -300,6 +300,28 @@ def test_optional_tool_context_uses_line_containment_without_changing_evidence(t
     assert no_match.findings[0].context.candidates == []
 
 
+def test_metadata_selection_and_imported_context_share_entry_points(tmp_path):
+    from mcp_auditor.analyzer import Analyzer
+    from mcp_auditor.importers.sarif import parse_sarif
+    from mcp_auditor.importers.tool_context import attach_tool_context
+
+    source = tmp_path / "server.py"
+    source.write_text("@mcp.tool()\ndef sample(value):\n    return value\n", encoding="utf-8")
+    data = _report()
+    physical = data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    physical["artifactLocation"]["uri"] = "server.py"
+    physical["region"]["startLine"] = 3
+
+    native = Analyzer().scan(str(source), components={"metadata"})
+    imported = attach_tool_context(parse_sarif(json.dumps(data)), str(tmp_path))
+
+    assert native.status == "partial"
+    assert imported.status == "unverified"
+    context = imported.findings[0].context
+    assert context.status == "matched"
+    assert context.candidates == native.entry_points
+
+
 def test_context_rejects_missing_traversal_and_symlink_without_reading_source(tmp_path):
     from mcp_auditor.importers.sarif import parse_sarif
     from mcp_auditor.importers.tool_context import attach_tool_context
