@@ -111,6 +111,30 @@ external scan completed or covered the intended sources. Imported messages,
 producer metadata and paths can contain sensitive information; review JSON
 before sharing it.
 
+#### Optional tool context
+
+To associate imported locations with candidate local MCP tools, supply a
+trusted source root explicitly:
+
+```bash
+mcp-auditor --import-sarif external.sarif --format json --mcp-context-root ./project
+```
+
+Python callers may use `attach_tool_context(external, root)` from
+`mcp_auditor.importers.tool_context`. The returned report preserves the
+original finding and adds context with basis `line-containment` and status
+`matched`, `ambiguous`, `no-match`, or `unavailable`. Multiple overlapping
+tool spans remain candidates rather than a single asserted match. Location
+containment does not establish reachability, execution or exploitability.
+
+Context is limited to Python files below the chosen root, at most 128 distinct
+source URIs and 5 MiB per file. Symlinks are not followed, including symlinks
+within the root. Missing locations, parsing or access failures, unsupported
+platforms, and exceeded limits are recorded as unavailable. Where safe
+descriptor-relative, no-follow access is unavailable, no source is read.
+Tool association is not attempted unless requested and does not change
+import completion status.
+
 ### Reasoning providers
 
 Pass an `LLMProvider` instance to enable a different reasoning implementation:

@@ -47,10 +47,12 @@ class EntryPointExtractor:
     def extract(self, file_path: str) -> List[ToolEntryPoint]:
         source = Path(file_path).read_text(encoding="utf-8")
         try:
-            tree = ast.parse(source, filename=file_path)
+            return self.extract_source(source, file_path)
         except SyntaxError:
             return []
 
+    def extract_source(self, source: str, file_path: str) -> List[ToolEntryPoint]:
+        tree = ast.parse(source, filename=file_path)
         entry_points: List[ToolEntryPoint] = []
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):

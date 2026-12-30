@@ -11,6 +11,8 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, Field
 
+from mcp_auditor.extractors.entry_points import ToolEntryPoint
+
 MAX_SARIF_BYTES = 5 * 1024 * 1024
 
 
@@ -35,6 +37,13 @@ class ProducerSuppression(BaseModel):
     justification: str | None
 
 
+class ToolContext(BaseModel):
+    basis: Literal["line-containment"] = "line-containment"
+    status: Literal["matched", "ambiguous", "no-match", "unavailable"]
+    candidates: list[ToolEntryPoint] = Field(default_factory=list)
+    message: str | None = None
+
+
 class ImportedFinding(BaseModel):
     rule_id: str
     message: str
@@ -43,6 +52,7 @@ class ImportedFinding(BaseModel):
     location: ImportedLocation | None
     producer_suppressions: list[ProducerSuppression]
     suppressed: Literal[False] = False
+    context: ToolContext | None = None
 
 
 class ImportedScan(BaseModel):
@@ -79,20 +89,7 @@ def _message(value: Any) -> str:
     return _text(_object(value, "message").get("text"), "message.text")
 
 
-def _location(value: Any) -> ImportedLocation | None:
-    locations = _array(value, "locations")
-    if not locations:
-        return None
-    if len(locations) != 1:
-        raise SARIFImportError("Only one physical location per result is supported.")
-    location = _object(locations[0], "location")
-    if "logicalLocations" in location:
-        raise SARIFImportError("Logical locations are not supported.")
-    physical = _object(location.get("physicalLocation"), "physicalLocation")
-    artifact = _object(physical.get("artifactLocation"), "artifactLocation")
-    if "uriBaseId" in artifact or "index" in artifact:
-        raise SARIFImportError("URI bases and artifact indexes are not supported.")
-    uri = _text(artifact.get("uri"), "artifactLocation.uri")
+def _relative_uri(uri: str) -> str:
     if re.search(r"%(?![0-9a-fA-F]{2})", uri) or any(
         ord(char) < 32 or ord(char) == 127 for char in uri
     ):
@@ -110,6 +107,24 @@ def _location(value: Any) -> ImportedLocation | None:
         or not decoded
     ):
         raise SARIFImportError("Only relative, non-traversing location URIs are supported.")
+    return decoded
+
+
+def _location(value: Any) -> ImportedLocation | None:
+    locations = _array(value, "locations")
+    if not locations:
+        return None
+    if len(locations) != 1:
+        raise SARIFImportError("Only one physical location per result is supported.")
+    location = _object(locations[0], "location")
+    if "logicalLocations" in location:
+        raise SARIFImportError("Logical locations are not supported.")
+    physical = _object(location.get("physicalLocation"), "physicalLocation")
+    artifact = _object(physical.get("artifactLocation"), "artifactLocation")
+    if "uriBaseId" in artifact or "index" in artifact:
+        raise SARIFImportError("URI bases and artifact indexes are not supported.")
+    uri = _text(artifact.get("uri"), "artifactLocation.uri")
+    _relative_uri(uri)
     line = None
     if "region" in physical:
         region = _object(physical["region"], "region")
