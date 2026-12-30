@@ -22,7 +22,7 @@ This project helps you find **signals worth reviewing before you ship**.
 
 | 🔍 **Look at both sides** | 🧭 **Get useful context** |
 |---|---|
-| Inspect AI-facing tool descriptions **and** Python source patterns in the same scan. | See the rule, location, evidence, and remediation guidance alongside a finding. |
+| Inspect AI-facing tool descriptions **and** Python source patterns in the same scan. | See the rule, location, description, and remediation guidance alongside a finding. |
 | 🏠 **Start locally** | 🚦 **Bring it into CI** |
 | Scan without an LLM, API key, or network connection by default. | Generate reports, export SARIF, and choose when findings should fail your workflow. |
 
@@ -58,9 +58,9 @@ The included synthetic example produces a finding like this:
 > **Evidence:** credential-path references in the tool description<br>
 > **Next step:** review the description and the report's remediation guidance
 
-This is a shortened illustration. Generate a fresh report to see the full
-evidence and guidance. A [historical sample report](eval/results/corpus/direct-poisoning-report.md)
-shows the format but may have outdated counts.
+This is a shortened illustration. Generate a fresh report to see the finding
+details and guidance. A [historical sample report](eval/results/corpus/direct-poisoning-report.md)
+shows an earlier format and may have outdated counts.
 
 ## Quick start
 

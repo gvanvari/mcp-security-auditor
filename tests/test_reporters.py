@@ -20,6 +20,7 @@ from mcp_auditor.extractors.threat_vector import (
     ThreatVectorType,
 )
 from mcp_auditor.reporters.markdown_reporter import MarkdownReporter
+from mcp_auditor.reporters.html_reporter import HTMLReporter
 from mcp_auditor.reporters.sarif_reporter import SARIFReporter
 
 
@@ -111,10 +112,12 @@ class TestMarkdownReporter:
         md = self.reporter.generate(findings)
         assert "MCP-TPA-001" in md
 
-    def test_finding_evidence_in_code_block(self):
-        findings = [_make_finding(evidence="~/.ssh/id_rsa")]
-        md = self.reporter.generate(findings)
-        assert "~/.ssh/id_rsa" in md
+    @pytest.mark.parametrize("reporter", [MarkdownReporter, HTMLReporter, SARIFReporter])
+    def test_report_omits_raw_evidence_but_retains_finding(self, reporter):
+        findings = [_make_finding(evidence="unique-sensitive-source-marker")]
+        report = reporter().generate(findings)
+        assert "unique-sensitive-source-marker" not in report
+        assert "MCP-TPA-001" in report
 
     def test_remediation_always_present(self):
         findings = [_make_finding()]
