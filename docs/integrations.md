@@ -55,6 +55,41 @@ sharing. Fields may be added within schema version `1.0`; consumers should
 ignore fields they do not recognize. `JSONScanReport` provides a Pydantic
 validation model for this version.
 
+### Parsing external SARIF
+
+The Python API can parse a pre-existing report without running its producer:
+
+```python
+from mcp_auditor.importers.sarif import parse_sarif
+
+external = parse_sarif(sarif_text)
+```
+
+This is a parser only; it does not yet read report files or incorporate
+external findings into native scan reports. It accepts UTF-8 JSON up to 5 MiB,
+SARIF version `2.1.0`, exactly one run and at most one invocation. A run must
+identify its tool driver by name. Results must have `ruleId` and `message.text`;
+their level, one physical location, and producer suppressions are optional.
+Locations use a relative, non-traversing URI and optionally a positive
+`region.startLine`. URI bases, artifact indexes, remote or absolute URIs,
+multiple locations, non-text messages and index-only rule references are not
+supported. Consequently, this profile does not accept every report produced by
+the auditor's own SARIF exporter, which uses a URI base.
+
+The parser rejects malformed JSON, duplicate keys, numeric tokens longer than
+128 characters, non-finite numbers and unsupported structures
+with `SARIFImportError`; it never opens or fetches a referenced URI. Producer
+execution notifications are retained as text. Configuration notifications,
+exception details, rule references by index, tool extensions, code flows,
+stacks, related locations, fixes, and attachments are unsupported rather than
+silently treated as analyzed. Producer suppressions are retained as context
+but do not suppress findings locally.
+
+The versioned `ImportedScan` result has status `unverified` even if the
+producer claims success. Its original levels are preserved without guessing a
+normalized severity. A valid document alone does not establish that the
+external scan completed or covered the intended sources.
+
 ### Reasoning providers
 
 Pass an `LLMProvider` instance to enable a different reasoning implementation:
