@@ -21,7 +21,7 @@ remediation: >
   accessed, ensure the tool's return value does not include the raw secret.
 
 references:
-  - "OWASP LLM06: Sensitive Information Disclosure"
+  - "OWASP LLM06: Sensitive Information Disclosure (edition unverified)"
   - "CWE-526: Cleartext Storage of Sensitive Information in an Environment Variable"
   - "https://owasp.org/www-project-top-10-for-large-language-model-applications/"
 

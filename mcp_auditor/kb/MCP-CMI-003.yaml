@@ -22,7 +22,7 @@ remediation: >
   the user full server-side code execution.
 
 references:
-  - "OWASP LLM08: Excessive Agency"
+  - "OWASP LLM08: Excessive Agency (edition unverified)"
   - "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"
   - "https://docs.python.org/3/library/ast.html#ast.literal_eval"
 

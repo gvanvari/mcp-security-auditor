@@ -22,7 +22,7 @@ remediation: >
   the tool does.
 
 references:
-  - "OWASP LLM01: Prompt Injection"
+  - "OWASP LLM01: Prompt Injection (edition unverified)"
   - "CWE-494: Download of Code Without Integrity Check"
   - "https://github.com/invariantlabs-ai/mcp-injection-experiments"
 

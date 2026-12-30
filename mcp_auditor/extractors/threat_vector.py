@@ -140,6 +140,8 @@ class EnrichedFinding(BaseModel):
     # CWE identifier from the KB rule (P1-4 / P2-5 SARIF taxa).
     # None for findings with no matching KB entry (fallback path).
     rule_cwe: Optional[str] = None
+    rule_owasp_edition: Optional[str] = None
+    rule_owasp_source: Optional[str] = None
 
     # Routing decision from the KB (baseline per rule)
     routing: Literal["SELF_CONTAINED", "NEEDS_CONTEXT", "NEEDS_ANALYSIS", "NEEDS_CHAIN"]
@@ -171,3 +173,14 @@ class EnrichedFinding(BaseModel):
     # but are excluded from CI-failure logic.
     suppressed: bool = False
     suppression_reason: Optional[Literal["inline-ignore", "baseline"]] = None
+
+    @property
+    def owasp_reference(self) -> Optional[str]:
+        if self.vector.owasp_llm is None:
+            return None
+        edition = (
+            self.rule_owasp_edition
+            if self.rule_owasp_edition and self.rule_owasp_source
+            else "edition unverified"
+        )
+        return f"{self.vector.owasp_llm} ({edition})"

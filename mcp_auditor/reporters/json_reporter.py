@@ -13,6 +13,7 @@ from mcp_auditor.suppression import compute_fingerprint
 
 if TYPE_CHECKING:
     from mcp_auditor.analyzer import ScanEnvelope
+    from mcp_auditor.extractors.threat_vector import EnrichedFinding
 
 
 class JSONSource(BaseModel):
@@ -49,6 +50,12 @@ class JSONFingerprint(BaseModel):
     value: str
 
 
+class JSONOWASP(BaseModel):
+    identifier: str
+    edition: str | None
+    source: str | None
+
+
 class JSONFinding(BaseModel):
     rule_id: str
     source: str
@@ -62,6 +69,7 @@ class JSONFinding(BaseModel):
     suppression: JSONSuppression
     fingerprint: JSONFingerprint
     llm_analysis: str | None
+    owasp: JSONOWASP | None = None
 
 
 class JSONScanReport(BaseModel):
@@ -87,6 +95,18 @@ def _line_number(location: str, file_path: str) -> int | None:
             return int(suffix)
     match = re.fullmatch(r"line ([1-9]\d*)", location)
     return int(match.group(1)) if match else None
+
+
+def _owasp_reference(finding: EnrichedFinding) -> JSONOWASP | None:
+    identifier = finding.vector.owasp_llm
+    if identifier is None:
+        return None
+    verified = bool(finding.rule_owasp_edition and finding.rule_owasp_source)
+    return JSONOWASP(
+        identifier=identifier,
+        edition=finding.rule_owasp_edition if verified else None,
+        source=finding.rule_owasp_source if verified else None,
+    )
 
 
 class JSONReporter:
@@ -142,6 +162,7 @@ class JSONReporter:
                         version=1, value=compute_fingerprint(finding, result.file_path)
                     ),
                     llm_analysis=finding.llm_analysis,
+                    owasp=_owasp_reference(finding),
                 )
                 for finding in result.findings
             ],

@@ -19,7 +19,7 @@ remediation: >
   architecture document — never the LLM-visible docstring.
 
 references:
-  - "OWASP LLM01: Prompt Injection"
+  - "OWASP LLM01: Prompt Injection (edition unverified)"
   - "CWE-610: Externally Controlled Reference to a Resource in Another Sphere"
   - "https://github.com/invariantlabs-ai/mcp-injection-experiments"
 

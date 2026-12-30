@@ -104,8 +104,10 @@ class MarkdownReporter:
             "",
         ]
 
-        if v.owasp_llm:
-            lines.append(f"**OWASP LLM Top 10:** {v.owasp_llm}  ")
+        if finding.owasp_reference:
+            lines.append(f"**OWASP LLM Top 10:** {finding.owasp_reference}  ")
+            if finding.rule_owasp_source:
+                lines.append(f"**OWASP source:** {finding.rule_owasp_source}  ")
             lines.append("")
 
         # LLM analysis for NEEDS_CONTEXT/NEEDS_ANALYSIS findings
