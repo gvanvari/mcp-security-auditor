@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from mcp_auditor.analyzer import main
+from mcp_auditor.analyzer import main, scan_all
 from mcp_auditor.extractors.threat_vector import (
     Confidence,
     EnrichedFinding,
@@ -90,6 +90,123 @@ def _write_source(tmp_path: Path, extra_line: str | None = None, ignore_line: in
     p = tmp_path / "server.py"
     p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return p
+
+
+@pytest.mark.parametrize(
+    "mode, expected_exit, suppressed",
+    [("matching", 0, True), ("nonmatching", 1, False), ("baseline", 0, True)],
+)
+def test_suppression_is_consistent_across_file_directory_and_action(
+    tmp_path, monkeypatch, mode, expected_exit, suppressed
+):
+    from tests.test_github_action_script import _run_script
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "package"
+    root.mkdir()
+    comment = {
+        "matching": "# mcp-auditor: ignore[MCP-CMI-002]",
+        "nonmatching": "# mcp-auditor: ignore[MCP-SSRF-001]",
+        "baseline": None,
+    }[mode]
+    _write_source(root, comment)
+    file_path = "package/server.py"
+    baseline = tmp_path / "baseline.json"
+    baseline_args = []
+    if mode == "baseline":
+        created = CliRunner().invoke(
+            main, [file_path, "--write-baseline", "--baseline", str(baseline)]
+        )
+        assert created.exit_code == 0, (created.output, created.exception)
+        baseline_args = ["--baseline", str(baseline)]
+
+    single = CliRunner().invoke(
+        main, [file_path, "--format", "sarif", "--fail-on", "high", *baseline_args]
+    )
+    directory = CliRunner().invoke(
+        scan_all, ["package", "--output-dir", str(tmp_path / "reports"),
+                   "--fail-on", "high", *baseline_args]
+    )
+    action_code, action_outputs, action_log = _run_script(
+        tmp_path, {
+            "INPUT_PATH": "package", "INPUT_FORMAT": "none", "INPUT_FAIL_ON": "high",
+            "INPUT_BASELINE": str(baseline) if mode == "baseline" else "",
+        }
+    )
+    assert single.exit_code == expected_exit, (single.output, single.exception)
+    assert directory.exit_code == expected_exit, (directory.output, directory.exception)
+    assert action_code == expected_exit, action_log
+
+    single_findings = json.loads(single.stdout)["runs"][0]["results"]
+    action_findings = json.loads(
+        Path(action_outputs["sarif-path"]).read_text(encoding="utf-8")
+    )["runs"][0]["results"]
+    assert single_findings and action_findings
+    assert bool(single_findings[0].get("suppressions")) is suppressed
+    assert bool(action_findings[0].get("suppressions")) is suppressed
+    html = (tmp_path / "reports" / "server-report.html").read_text(encoding="utf-8")
+    assert ("SUPPRESSED" in html) is suppressed
+
+
+def test_baseline_requires_exact_path_spelling(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "package"
+    root.mkdir()
+    _write_source(root)
+    baseline = tmp_path / "baseline.json"
+    created = CliRunner().invoke(
+        main, ["package/server.py", "--write-baseline", "--baseline", str(baseline)]
+    )
+    assert created.exit_code == 0
+
+    directory = CliRunner().invoke(
+        scan_all, [str(root), "--output-dir", str(tmp_path / "reports"),
+                   "--baseline", str(baseline), "--fail-on", "high"]
+    )
+    assert directory.exit_code == 1, (directory.output, directory.exception)
+    html = (tmp_path / "reports" / "server-report.html").read_text(encoding="utf-8")
+    assert "SUPPRESSED" not in html
+
+
+def test_current_directory_baseline_keeps_dot_prefix(tmp_path, monkeypatch):
+    from tests.test_github_action_script import _run_script
+
+    monkeypatch.chdir(tmp_path)
+    _write_source(tmp_path)
+    baseline = tmp_path / "baseline.json"
+    created = CliRunner().invoke(
+        main, ["./server.py", "--write-baseline", "--baseline", str(baseline)]
+    )
+    assert created.exit_code == 0
+    directory = CliRunner().invoke(
+        scan_all, [".", "--output-dir", str(tmp_path / "reports"),
+                   "--baseline", str(baseline)]
+    )
+    action_code, _, log = _run_script(
+        tmp_path, {"INPUT_PATH": ".", "INPUT_FORMAT": "none", "INPUT_BASELINE": str(baseline)}
+    )
+    assert directory.exit_code == 0, (directory.output, directory.exception)
+    assert action_code == 0, log
+
+
+def test_directory_baseline_keeps_new_findings_gating(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "package"
+    root.mkdir()
+    _write_source(root)
+    (root / "new.py").write_text(_VULNERABLE_SOURCE, encoding="utf-8")
+    baseline = tmp_path / "baseline.json"
+    created = CliRunner().invoke(
+        main, ["package/server.py", "--write-baseline", "--baseline", str(baseline)]
+    )
+    assert created.exit_code == 0
+    result = CliRunner().invoke(
+        scan_all, ["package", "--output-dir", str(tmp_path / "reports"),
+                   "--baseline", str(baseline), "--fail-on", "high"]
+    )
+    assert result.exit_code == 1, (result.output, result.exception)
+    assert "SUPPRESSED" in (tmp_path / "reports" / "server-report.html").read_text()
+    assert "SUPPRESSED" not in (tmp_path / "reports" / "new-report.html").read_text()
 
 
 # ---------------------------------------------------------------------------

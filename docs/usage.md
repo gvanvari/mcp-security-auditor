@@ -151,7 +151,7 @@ keeps only the first finding for each rule and line, even when evidence differs.
 
 Suppressions mark findings rather than removing them from reports; suppressed
 findings do not fail the severity gate. These controls apply to the single-file
-CLI and GitHub Action:
+CLI, directory CLI, and GitHub Action:
 
 - **Inline ignore:** add `# mcp-auditor: ignore[RULE-ID]` to the offending
   source line. A bare `# mcp-auditor: ignore` suppresses every rule on that line.
@@ -161,9 +161,12 @@ CLI and GitHub Action:
   ```bash
   mcp-auditor path/to/mcp_server.py --write-baseline
   mcp-auditor path/to/mcp_server.py --baseline .mcp-auditor-baseline
+  mcp-auditor-all path/to --baseline .mcp-auditor-baseline
   ```
 
-Baseline entries use rule ID, location, and evidence, so a finding that moves
-or changes is treated as new. `mcp-auditor-all` does not currently apply
-inline ignores or baselines; its reports, including the attack-surface map,
-use the original findings.
+Baseline entries use rule ID, exact file path spelling, location, and evidence,
+so a finding that moves or changes is treated as new. Use the same path spelling
+when creating and applying a baseline: relative and absolute paths are not
+automatically treated as equivalent. Directory scans preserve the directory
+path spelling supplied by the caller when constructing file paths. Suppression
+is acceptance of a finding, not a fix.

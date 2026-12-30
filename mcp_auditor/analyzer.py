@@ -369,6 +369,33 @@ def _scan_notifications(result: ScanEnvelope) -> List[str]:
     return messages
 
 
+def _load_requested_baseline(baseline_path: Optional[str]) -> Optional[set[str]]:
+    if not baseline_path:
+        return None
+    if not Path(baseline_path).exists():
+        console.print(f"[yellow]Baseline file not found:[/yellow] {baseline_path} (treating as empty)")
+    return load_baseline(baseline_path)
+
+
+def _apply_suppressions(
+    findings: List[EnrichedFinding],
+    file_path: str,
+    scan_status: str,
+    baseline: Optional[set[str]],
+) -> tuple[List[EnrichedFinding], List[str]]:
+    messages = []
+    if findings:
+        try:
+            findings = apply_inline_ignores(findings, file_path)
+        except UnicodeError:
+            if scan_status == "complete":
+                raise
+            messages.append("Could not read inline ignores as UTF-8; findings remain unsuppressed.")
+    if baseline is not None:
+        findings = apply_baseline(findings, file_path, baseline)
+    return findings, messages
+
+
 @click.command()
 @click.argument("file", type=click.Path(exists=True), required=False)
 @click.option(
@@ -487,16 +514,11 @@ def main(
     for notification in notifications:
         console.print(notification, style="yellow", markup=False)
 
-    # Suppression (P2-2) — inline ignore comments always apply; baseline is opt-in.
-    if findings:
-        try:
-            findings = apply_inline_ignores(findings, file)
-        except UnicodeError:
-            if result.status == "complete":
-                raise
-            message = "Could not read inline ignores as UTF-8; findings remain unsuppressed."
-            notifications.append(message)
-            console.print(message, style="yellow", markup=False)
+    baseline = _load_requested_baseline(baseline_path if not write_baseline_flag else None)
+    findings, suppression_messages = _apply_suppressions(findings, file, result.status, baseline)
+    notifications.extend(suppression_messages)
+    for message in suppression_messages:
+        console.print(message, style="yellow", markup=False)
 
     effective_baseline_path = baseline_path or DEFAULT_BASELINE_PATH
 
@@ -509,11 +531,6 @@ def main(
         return
     if write_baseline_flag:
         console.print("Baseline not written: scan is incomplete.", style="yellow")
-
-    if baseline_path and not write_baseline_flag:
-        if not Path(baseline_path).exists():
-            console.print(f"[yellow]Baseline file not found:[/yellow] {baseline_path} (treating as empty)")
-        findings = apply_baseline(findings, file, load_baseline(baseline_path))
 
     if not findings and result.status == "complete":
         if imported is not None:
@@ -614,12 +631,20 @@ _EXCLUDED_DIRS_SET: frozenset[str] = frozenset({
     show_default=True,
     help="Minimum severity (across all scanned files) that causes a non-zero exit code. 'none' disables the finding gate.",
 )
+@click.option(
+    "--baseline",
+    "baseline_path",
+    type=click.Path(),
+    default=None,
+    help="Path to a baseline file of accepted findings.",
+)
 def scan_all(
     directory: str,
     output_dir: str,
     llm: bool,
     model: str,
     fail_on: str,
+    baseline_path: Optional[str],
 ) -> None:
     """Scan all .py files in DIRECTORY (recursively) and produce individual + comparison reports.
 
@@ -672,6 +697,7 @@ def scan_all(
 
     analyzer = Analyzer()
     html_reporter = HTMLReporter()
+    baseline = _load_requested_baseline(baseline_path)
     all_results: dict = {}
     file_analyses: List[AnalysisResult] = []
     if discovery_errors:
@@ -684,8 +710,11 @@ def scan_all(
         # Use relative path as key so subdirectory files are distinguishable
         result_key = str(rel)
         console.print(f"  Scanning [bold]{rel}[/bold]...", style="blue")
-        result = analyzer.scan(str(py_file), api_key=api_key, model=model)
-        findings = result.findings
+        scan_path = os.path.join(directory, str(rel))
+        result = analyzer.scan(scan_path, api_key=api_key, model=model)
+        findings, suppression_messages = _apply_suppressions(
+            result.findings, scan_path, result.status, baseline
+        )
         all_results[result_key] = findings
         file_analyses.append(
             AnalysisResult(id=result_key, status=result.status, required=True)
@@ -693,13 +722,15 @@ def scan_all(
         if result.status != "complete":
             for notification in _scan_notifications(result):
                 console.print(f"  {rel}: {notification}", style="yellow", markup=False)
+        for message in suppression_messages:
+            console.print(f"  {rel}: {message}", style="yellow", markup=False)
 
         # Individual HTML report — mirror subdir structure under output_dir
         report_stem = str(rel).replace("/", "__").replace("\\", "__").replace(".py", "")
         report_path = out / f"{report_stem}-report.html"
         report_path.write_text(
             html_reporter.generate(
-                findings, file_path=str(py_file), scan_status=result.status
+                findings, file_path=scan_path, scan_status=result.status
             ),
             encoding="utf-8",
         )
