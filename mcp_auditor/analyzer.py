@@ -23,6 +23,8 @@ from rich.console import Console
 from mcp_auditor.kb.router import KBRouter
 from mcp_auditor.extractors.ast_extractor import ASTExtractor, _MAX_FILE_SIZE_BYTES
 from mcp_auditor.extractors.entry_points import EntryPointExtractor, ToolEntryPoint
+from mcp_auditor.importers.sarif import SARIFImportError, import_sarif_file
+from mcp_auditor.importers.tool_context import attach_tool_context
 from mcp_auditor.extractors.threat_vector import EnrichedFinding, ScanResult, ThreatVector
 from mcp_auditor.extractors.tool_description_analyzer import ToolDescriptionAnalyzer
 from mcp_auditor.reasoner.llm_provider import (
@@ -34,6 +36,7 @@ from mcp_auditor.reasoner.llm_provider import (
 from mcp_auditor.reporters.markdown_reporter import MarkdownReporter
 from mcp_auditor.reporters.sarif_reporter import SARIFReporter
 from mcp_auditor.reporters.html_reporter import HTMLReporter
+from mcp_auditor.reporters.json_reporter import JSONReporter
 from mcp_auditor.reporters.comparison_reporter import ComparisonReporter
 from mcp_auditor.reporters.metrics_reporter import MetricsReporter
 from mcp_auditor.reporters.attack_surface_reporter import AttackSurfaceReporter
@@ -367,11 +370,11 @@ def _scan_notifications(result: ScanEnvelope) -> List[str]:
 
 
 @click.command()
-@click.argument("file", type=click.Path(exists=True))
+@click.argument("file", type=click.Path(exists=True), required=False)
 @click.option(
     "--format",
     "output_format",
-    type=click.Choice(["markdown", "sarif", "html", "both"], case_sensitive=False),
+    type=click.Choice(["markdown", "sarif", "html", "json", "both"], case_sensitive=False),
     default="markdown",
     show_default=True,
     help="Output format.",
@@ -417,8 +420,21 @@ def _scan_notifications(result: ScanEnvelope) -> List[str]:
     default=False,
     help="Write current findings to the baseline file (see --baseline) instead of reporting, then exit.",
 )
+@click.option(
+    "--import-sarif",
+    "sarif_path",
+    type=click.Path(),
+    default=None,
+    help="Import a supported pre-generated SARIF report (JSON output only).",
+)
+@click.option(
+    "--mcp-context-root",
+    type=click.Path(exists=True, file_okay=False),
+    default=None,
+    help="Associate imported source locations with candidate tools under this root.",
+)
 def main(
-    file: str,
+    file: Optional[str],
     output_format: str,
     output: Optional[str],
     llm: bool,
@@ -426,8 +442,37 @@ def main(
     fail_on: str,
     baseline_path: Optional[str],
     write_baseline_flag: bool,
+    sarif_path: Optional[str],
+    mcp_context_root: Optional[str],
 ) -> None:
     """Audit an MCP server Python file for security threats."""
+
+    if file is None and sarif_path is None:
+        raise click.UsageError("Provide a source file or --import-sarif.")
+    if sarif_path and output_format != "json":
+        raise click.UsageError("--import-sarif requires --format json.")
+    if mcp_context_root is not None and not sarif_path:
+        raise click.UsageError("--mcp-context-root requires --import-sarif.")
+    if sarif_path and write_baseline_flag:
+        raise click.UsageError("Cannot write a baseline while importing unverified results.")
+    if file is None and (llm or baseline_path):
+        raise click.UsageError("--llm and --baseline require a native source file.")
+
+    imported = None
+    if sarif_path:
+        try:
+            imported = import_sarif_file(sarif_path)
+        except SARIFImportError as exc:
+            raise click.ClickException(str(exc)) from exc
+        if mcp_context_root is not None:
+            imported = attach_tool_context(imported, mcp_context_root)
+        console.print("Imported scan completion is unverified.", style="yellow")
+    if file is None:
+        if imported is None:
+            raise click.UsageError("Provide a source file or --import-sarif.")
+        report = JSONReporter().generate_combined(None, [imported])
+        _write_or_print(report, output)
+        sys.exit(3)
 
     api_key: Optional[str] = None
     if llm:
@@ -471,10 +516,14 @@ def main(
         findings = apply_baseline(findings, file, load_baseline(baseline_path))
 
     if not findings and result.status == "complete":
-        console.print("[green]No findings detected.[/green]")
+        if imported is not None:
+            console.print("No native findings detected.")
+        else:
+            console.print("[green]No findings detected.[/green]")
     elif findings:
         suppressed_count = sum(1 for f in findings if f.suppressed)
-        summary = f"Found [bold red]{len(findings)}[/bold red] finding(s)"
+        category = "native " if imported is not None else ""
+        summary = f"Found [bold red]{len(findings)}[/bold red] {category}finding(s)"
         if suppressed_count:
             summary += f", [dim]{suppressed_count} suppressed[/dim]"
         console.print(summary + ".")
@@ -491,6 +540,14 @@ def main(
         report = HTMLReporter().generate(findings, file_path=file, scan_status=result.status)
         _write_or_print(report, output)
 
+    if output_format == "json":
+        json_result = result.model_copy(update={"findings": findings})
+        report = (
+            JSONReporter().generate_combined(json_result, [imported])
+            if imported else JSONReporter().generate(json_result)
+        )
+        _write_or_print(report, output)
+
     if output_format in ("sarif", "both"):
         sarif = SARIFReporter().generate(
             findings, file_path=file, scan_status=result.status, notifications=notifications
@@ -504,7 +561,7 @@ def main(
     # P2-2) meets or exceeds --fail-on (P2-3, default HIGH — unchanged from
     # prior hardcoded behavior). constant-reachability findings and suppressed
     # findings (inline ignore or baseline) are reported but never fail CI.
-    if result.status != "complete":
+    if result.status != "complete" or imported is not None:
         sys.exit(3)
     if _exceeds_threshold(findings, fail_on):
         sys.exit(1)
